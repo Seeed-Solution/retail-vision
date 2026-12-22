@@ -98,33 +98,40 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
         return !cfg_.class_aware || a.class_id == b.class_id;
     };
 
-    // Pass 1: IoU on velocity-predicted boxes.
-    std::vector<size_t> unmatched;
+    // Pass 1: IoU on velocity-predicted boxes, best pair first, so an
+    // older track's weak overlap cannot take a detection that a younger
+    // track overlaps strongly. Edges are built in `order`, so stable_sort
+    // still gives exact ties to the older track.
+    struct Edge {
+        float iou;
+        size_t track;
+        size_t det;
+    };
+    std::vector<Edge> edges;
     for (size_t oi : order) {
-        Track& tr = tracks_[oi];
+        const Track& tr = tracks_[oi];
         float px, py;
         predicted(tr, px, py);
         Detection pred = tr.det;
         pred.cx = px;
         pred.cy = py;
-        float best_iou = cfg_.iou_threshold;
-        int best = -1;
         for (size_t d = 0; d < dets.size(); ++d) {
-            if (det_used[d]) continue;
             if (!class_ok(tr.det, dets[d])) continue;
             float v = iou(pred, dets[d]);
-            if (v > best_iou) {
-                best_iou = v;
-                best = static_cast<int>(d);
-            }
-        }
-        if (best >= 0) {
-            det_used[best] = 1;
-            track_match[oi] = best;
-        } else {
-            unmatched.push_back(oi);
+            if (v <= cfg_.iou_threshold) continue;
+            edges.push_back({v, oi, d});
         }
     }
+    std::stable_sort(edges.begin(), edges.end(),
+                     [](const Edge& a, const Edge& b) { return a.iou > b.iou; });
+    for (const Edge& e : edges) {
+        if (track_match[e.track] >= 0 || det_used[e.det]) continue;
+        det_used[e.det] = 1;
+        track_match[e.track] = static_cast<int>(e.det);
+    }
+    std::vector<size_t> unmatched;
+    for (size_t oi : order)
+        if (track_match[oi] < 0) unmatched.push_back(oi);
 
     // Pass 2: centre-distance fallback for recently lost tracks.
     // The reference point depends on cfg_.anchor (§6.2): Center = box
