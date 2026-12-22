@@ -98,10 +98,18 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
         return !cfg_.class_aware || a.class_id == b.class_id;
     };
 
+    // The reference point depends on cfg_.anchor (§6.2): Center = box
+    // centre, BottomCenter = bottom-edge midpoint (ground point).
+    auto anchor_xy = [this](const Detection& d, float& ax, float& ay) {
+        ax = d.cx;
+        ay = (cfg_.anchor == TrackerConfig::BottomCenter) ? d.cy + d.h / 2 : d.cy;
+    };
+
     // Pass 1: IoU on velocity-predicted boxes, best pair first, so an
     // older track's weak overlap cannot take a detection that a younger
     // track overlaps strongly. Edges are built in `order`, so stable_sort
-    // still gives exact ties to the older track.
+    // still gives exact ties to the older track. A weak edge (IoU < 0.5)
+    // whose anchors are further apart than dist_threshold is vetoed.
     struct Edge {
         float iou;
         size_t track;
@@ -115,10 +123,15 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
         Detection pred = tr.det;
         pred.cx = px;
         pred.cy = py;
+        float pax, pay;
+        anchor_xy(pred, pax, pay);
         for (size_t d = 0; d < dets.size(); ++d) {
             if (!class_ok(tr.det, dets[d])) continue;
             float v = iou(pred, dets[d]);
             if (v <= cfg_.iou_threshold) continue;
+            float dax, day;
+            anchor_xy(dets[d], dax, day);
+            if (v < 0.5f && std::hypot(dax - pax, day - pay) > cfg_.dist_threshold) continue;
             edges.push_back({v, oi, d});
         }
     }
@@ -134,13 +147,6 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
         if (track_match[oi] < 0) unmatched.push_back(oi);
 
     // Pass 2: centre-distance fallback for recently lost tracks.
-    // The reference point depends on cfg_.anchor (§6.2): Center = box
-    // centre, BottomCenter = bottom-edge midpoint (ground point). IoU in
-    // pass 1 is unaffected by the anchor choice.
-    auto anchor_xy = [this](const Detection& d, float& ax, float& ay) {
-        ax = d.cx;
-        ay = (cfg_.anchor == TrackerConfig::BottomCenter) ? d.cy + d.h / 2 : d.cy;
-    };
     for (size_t oi : unmatched) {
         Track& tr = tracks_[oi];
         if (static_cast<int>(tr.misses) > kFallbackMaxMisses) continue;
