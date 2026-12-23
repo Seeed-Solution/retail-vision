@@ -78,6 +78,7 @@ def test_native_stage2_rejects_unknown_field_at_startup(tmp_path):
 @pytest.mark.parametrize("field,value", [
     ("input_hw", [True, 96]), ("input_hw", [32, 2**64-1]),
     ("charset", ["<blank>", "A"]), ("color", "gray"), ("backend", "auto"),
+    ("decoder", "beam"), ("pad_char", 1), ("prob_output", "true"),
     ("fallback_cpu", 1), ("roi", [0, 0, 1, 1]), ("classes", [2**64-1]),
     ("scale", float("nan")), ("mean", [0, float("inf"), 0]),
     ("min_gap_s", -1), ("max_per_track", 65), ("max_crops_per_frame", 17),
@@ -89,6 +90,35 @@ def test_top_stage2_rejects_invalid_fields(tmp_path, field, value):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw))
     with pytest.raises(ConfigError, match="stage2"):
+        load(str(path))
+
+
+def test_top_stage2_slot_argmax_accepts_nonempty_charset0_and_prob_output(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["stage2"] = {
+        "model_path": "/models/cct_s_v2_global.onnx",
+        "input_hw": [64, 128],
+        "charset": list("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"),
+        "ctc_layout": "tc",
+        "decoder": "slot_argmax",
+        "pad_char": "_",
+        "prob_output": True,
+        "roi": None,
+    }
+    jsonschema.validate(raw, SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    cfg = load(str(path))
+    native = runtime_config(cfg, 0)
+    assert native["stage2"]["decoder"] == "slot_argmax"
+    assert native["stage2"]["pad_char"] == "_"
+    assert native["stage2"]["prob_output"] is True
+    assert native["stage2"]["charset"][0] == "0"
+
+    # pad_char absent from charset must be rejected for slot_argmax
+    raw["stage2"]["pad_char"] = "#"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"stage2\.pad_char"):
         load(str(path))
 
 
