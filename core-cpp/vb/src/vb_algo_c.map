@@ -1,0 +1,12 @@
+{
+  global:
+    vb_pipe_api_version;
+    vb_pipe_create;
+    vb_pipe_destroy;
+    vb_pipe_reconfigure;
+    vb_pipe_step;
+    vb_pipe_track_removed;
+    vb_pipe_last_result;
+  local:
+    *;
+};

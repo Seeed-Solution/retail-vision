@@ -1,0 +1,52 @@
+{
+ "analyzer": "temporal_debounce",
+ "note": "Class filter, zone polygon filter, and coasting-track suppression: out-of-class, out-of-zone, and misses>0 frames do not count as hits; in-zone matching detections trigger.",
+ "config": {
+  "window_size": 4,
+  "min_hits": 2,
+  "min_confidence": 0.5,
+  "cooldown_s": 2.0,
+  "classes": [1],
+  "anchor": "bottom_center",
+  "zones": [
+   {"id": "yard", "polygon": [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]}
+  ]
+ },
+ "frames": [
+  {"seq": 1, "t": 0.0, "tracks": [{"track_id": 1, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 0, "misses": 0}]},
+  {"seq": 2, "t": 0.5, "tracks": [{"track_id": 2, "cx": 0.1, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 1, "misses": 0}]},
+  {"seq": 3, "t": 1.0, "tracks": [{"track_id": 3, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 1, "misses": 1}]},
+  {"seq": 4, "t": 1.5, "tracks": [{"track_id": 4, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.6, "class_id": 1, "misses": 0}]},
+  {"seq": 5, "t": 2.0, "tracks": [{"track_id": 4, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.7, "class_id": 1, "misses": 0}]},
+  {"seq": 6, "t": 3.0, "tracks": []},
+  {"seq": 7, "t": 4.0, "tracks": []},
+  {"seq": 8, "t": 4.5, "tracks": []},
+  {"seq": 9, "t": 6.0, "tracks": []},
+  {"seq": 10, "t": 6.01, "tracks": []}
+ ],
+ "expect_events": [
+  {
+   "seq": 5,
+   "type": "debounce_active",
+   "track_id": 0,
+   "fields": {
+    "active": true,
+    "consecutive_hits": 2,
+    "hits_in_window": 2,
+    "valid_count": 1,
+    "max_confidence": 0.7
+   }
+  },
+  {
+   "seq": 10,
+   "type": "debounce_clear",
+   "track_id": 0,
+   "fields": {
+    "active": false,
+    "consecutive_hits": 0,
+    "hits_in_window": 0,
+    "reason": "cooldown_expired"
+   }
+  }
+ ]
+}

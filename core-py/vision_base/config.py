@@ -152,7 +152,7 @@ def merge_plugins(config_plugins, app_plugins, *,
 # every add, which the supervisor retries forever.
 BUILTIN_ANALYZERS = frozenset({
     "line_cross", "zone", "dwell", "speed", "direction", "count_threshold",
-    "pose_angle",
+    "pose_angle", "temporal_debounce",
 })
 # Named in BASE-1 §6.2 but not implemented by this vb-runtime.
 UNIMPLEMENTED_ANALYZERS = frozenset({"slot_coverage", "stage2", "text_vote"})

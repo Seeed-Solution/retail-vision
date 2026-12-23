@@ -1,0 +1,17 @@
+{
+ "analyzer": "temporal_debounce",
+ "note": "Single-frame flicker and 4-of-8 sparse hits must never activate alarm (default window_size=8, min_hits=5, min_confidence=0.35, cooldown_s=5.0).",
+ "config": {},
+ "frames": [
+  {"seq": 1, "t": 0.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 1}]},
+  {"seq": 2, "t": 1.0, "tracks": []},
+  {"seq": 3, "t": 2.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.34, "class_id": 1}]},
+  {"seq": 4, "t": 3.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.8, "class_id": 0}]},
+  {"seq": 5, "t": 4.0, "tracks": []},
+  {"seq": 6, "t": 5.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.7, "class_id": 1}]},
+  {"seq": 7, "t": 6.0, "tracks": []},
+  {"seq": 8, "t": 7.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.6, "class_id": 0}]},
+  {"seq": 9, "t": 8.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.75, "class_id": 1}]}
+ ],
+ "expect_events": []
+}
