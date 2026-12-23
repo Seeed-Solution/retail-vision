@@ -18,9 +18,10 @@ DECODER_TYPES = {"yolox", "yolov8", "yolov8_dfl", "yolo_pose", "classify", "raw"
 DECODER_KEYS = {"type", "num_classes", "reg_max", "strides", "keypoints",
                 "top_k", "softmax", "grid_center_activation"}
 STAGE2_KEYS = {
-    "model_path", "input_hw", "charset", "color", "ctc_layout", "backend",
-    "fallback_cpu", "scale", "mean", "expand", "min_gap_s", "min_score",
-    "max_per_track", "max_crops_per_frame", "classes", "roi",
+    "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
+    "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
+    "expand", "min_gap_s", "min_score", "max_per_track",
+    "max_crops_per_frame", "classes", "roi",
 }
 TOP_LEVEL_KEYS = {
     "schema", "device_id", "backend", "runtime", "native", "state_dir",
@@ -315,10 +316,22 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
             _check_int(n, "stage2.input_hw", minimum=1)
             if n > 4096:
                 _err("stage2.input_hw", "must be <= 4096")
+        decoder = stage2.get("decoder", "ctc")
+        if not isinstance(decoder, str) or decoder not in {"ctc", "slot_argmax"}:
+            _err("stage2.decoder", "must be one of ['ctc', 'slot_argmax']")
         charset = stage2.get("charset")
-        if (not isinstance(charset, list) or len(charset) < 2 or charset[0] != ""
+        if (not isinstance(charset, list) or len(charset) < 2
                 or any(not isinstance(c, str) for c in charset)):
+            _err("stage2.charset", "requires at least 2 strings")
+        if decoder == "ctc" and charset[0] != "":
             _err("stage2.charset", "requires strings with empty blank at index 0")
+        if "pad_char" in stage2:
+            if not isinstance(stage2["pad_char"], str):
+                _err("stage2.pad_char", "must be a string")
+            if decoder == "slot_argmax" and stage2["pad_char"] and stage2["pad_char"] not in charset:
+                _err("stage2.pad_char", "must exist in stage2.charset")
+        if "prob_output" in stage2 and not isinstance(stage2["prob_output"], bool):
+            _err("stage2.prob_output", "must be boolean")
         for key, values in (("color", {"rgb", "bgr"}), ("ctc_layout", {"ct", "tc"}), ("backend", {"", "cpu"})):
             if key in stage2 and (not isinstance(stage2[key], str) or stage2[key] not in values):
                 _err(f"stage2.{key}", f"must be one of {sorted(values)}")

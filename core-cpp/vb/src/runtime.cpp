@@ -672,7 +672,10 @@ void Runtime::image_thread() {
                 reply(req, false, Json(), err); continue;
             }
             float mean = -1, minc = -1;
-            std::string text = ctc_greedy(out, image.stage2_layout, image.stage2_charset, &mean, &minc);
+            std::string text = (image.stage2_decoder == Stage2Decoder::SlotArgmax)
+                ? slot_argmax(out, image.stage2_layout, image.stage2_charset,
+                              image.stage2_pad_char, image.stage2_prob_output, &mean, &minc)
+                : ctc_greedy(out, image.stage2_layout, image.stage2_charset, &mean, &minc);
             if (mean < 0 || minc < 0) { reply(req, false, Json(), "invalid stage2 output"); continue; }
             Json applied{{"text", text}, {"mean_conf", mean}, {"min_char_conf", minc},
                          {"w", w}, {"h", h}, {"infer_ms", (now_s() - began) * 1000}};
@@ -820,9 +823,10 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
         if (!x.is_object())
             throw std::invalid_argument("stage2 config must be an object");
         static constexpr const char* kStage2Keys[] = {
-            "model_path", "input_hw", "charset", "color", "ctc_layout", "backend",
-            "fallback_cpu", "scale", "mean", "expand", "min_gap_s", "min_score",
-            "max_per_track", "max_crops_per_frame", "classes", "roi",
+            "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
+            "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
+            "expand", "min_gap_s", "min_score", "max_per_track",
+            "max_crops_per_frame", "classes", "roi",
         };
         for (auto it = x.begin(); it != x.end(); ++it) {
             bool known = false;
@@ -868,7 +872,31 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
             if (!c.is_string()) throw std::invalid_argument("stage2 charset must contain strings");
             s.stage2_charset.push_back(c.get<std::string>());
         }
-        if (!s.stage2_charset.front().empty()) throw std::invalid_argument("stage2 charset[0] must be blank");
+        std::string decoder = "ctc";
+        if (x.contains("decoder")) {
+            if (!x.at("decoder").is_string()) throw std::invalid_argument("stage2 decoder must be a string");
+            decoder = x.at("decoder").get<std::string>();
+        }
+        if (decoder != "ctc" && decoder != "slot_argmax")
+            throw std::invalid_argument("stage2 decoder must be ctc or slot_argmax");
+        s.stage2_decoder = (decoder == "slot_argmax") ? Stage2Decoder::SlotArgmax : Stage2Decoder::Ctc;
+        if (s.stage2_decoder == Stage2Decoder::Ctc) {
+            if (!s.stage2_charset.front().empty()) throw std::invalid_argument("stage2 charset[0] must be blank");
+        }
+        if (x.contains("pad_char")) {
+            if (!x.at("pad_char").is_string()) throw std::invalid_argument("stage2 pad_char must be a string");
+            s.stage2_pad_char = x.at("pad_char").get<std::string>();
+            if (s.stage2_decoder == Stage2Decoder::SlotArgmax && !s.stage2_pad_char.empty() &&
+                std::find(s.stage2_charset.begin(), s.stage2_charset.end(), s.stage2_pad_char) == s.stage2_charset.end()) {
+                throw std::invalid_argument("stage2 pad_char must exist in charset");
+            }
+        } else if (s.stage2_decoder == Stage2Decoder::SlotArgmax) {
+            s.stage2_pad_char = "_";
+        }
+        if (x.contains("prob_output")) {
+            if (!x.at("prob_output").is_boolean()) throw std::invalid_argument("stage2 prob_output must be a boolean");
+            s.stage2_prob_output = x.at("prob_output").get<bool>();
+        }
         std::string color = x.value("color", std::string("rgb"));
         if (color != "rgb" && color != "bgr") throw std::invalid_argument("stage2 color must be rgb or bgr");
         ss.bgr = color == "bgr";
@@ -919,9 +947,7 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
             if (fallback_used && reason.empty()) reason = "requested backend unavailable; using cpu fallback";
         } else s.stage2_backend = backend_->name();
         if (!s.stage2) { if (err.empty()) err = "stage2 unsupported"; return false; }
-        if (stream && s.stage2_backend == "cpu" && std::string(backend_->name()) == "rknn") {
-            err = "stage2 cpu needs host frames"; return false;
-        }
+        (void)stream;
         std::vector<uint8_t> zero(static_cast<size_t>(ss.in_w) * ss.in_h * 3);
         TensorView output;
         if (s.stage2->infer_rgb(zero.data(), ss.in_w, ss.in_h, ss.in_w * 3, &output, err) != 0) return false;
@@ -935,6 +961,9 @@ bool Runtime::configure_stage2(StreamState& target, const Json& x, std::string& 
         target.stage2_spec = s.stage2_spec;
         target.stage2_charset = std::move(s.stage2_charset);
         target.stage2_layout = s.stage2_layout;
+        target.stage2_decoder = s.stage2_decoder;
+        target.stage2_pad_char = std::move(s.stage2_pad_char);
+        target.stage2_prob_output = s.stage2_prob_output;
         target.stage2_filter = std::move(s.stage2_filter);
         target.stage2_backend = s.stage2_backend;
         target.stage2_fallback_reason = reason;

@@ -240,6 +240,9 @@ struct StreamState {
     std::string stage2_backend, stage2_fallback_reason;
     std::vector<std::string> stage2_charset;
     CtcLayout stage2_layout = CtcLayout::CT;
+    Stage2Decoder stage2_decoder = Stage2Decoder::Ctc;
+    std::string stage2_pad_char;
+    bool stage2_prob_output = false;
     Stage2FilterConfig stage2_filter;
     std::map<uint32_t, Stage2TrackState> stage2_tracks;
     StreamMetrics metrics;

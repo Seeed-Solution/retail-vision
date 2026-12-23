@@ -233,12 +233,39 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
         std::string s2err;
         double stage2_start = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         bool stage2_failed = false;
-        if (!crops.empty() && s->stage2->infer_crops(f, crops.data(), crops.size(), outs.data(), s2err) == 0) {
+        const FrameBuf* s2_frame = &f;
+        FrameBuf host_copy;
+        std::vector<uint8_t> host_rgb;
+        if (!crops.empty() && s->stage2_backend == "cpu" && f.mem != Mem::Host) {
+            int rw = 0, rh = 0;
+            std::string copy_err;
+            const int source_w = f.full_w > 0 ? f.full_w : f.w;
+            const int source_h = f.full_h > 0 ? f.full_h : f.h;
+            size_t expected_bytes = 0;
+            const bool layout_ok = source_w > 0 &&
+                static_cast<size_t>(source_w) <= kMaxHostRgbBytes / 3u &&
+                host_rgb_layout_bytes(source_w, source_h, source_w * 3, expected_bytes);
+            if (layout_ok && ctx->copy_snapshot_rgb(f, host_rgb, rw, rh, copy_err) &&
+                rw == source_w && rh == source_h && host_rgb.size() == expected_bytes) {
+                host_copy.w = rw;
+                host_copy.h = rh;
+                host_copy.stride = rw * 3;
+                host_copy.full_w = rw;
+                host_copy.full_h = rh;
+                host_copy.fmt = PixFmt::RGB888;
+                host_copy.mem = Mem::Host;
+                host_copy.host = host_rgb.data();
+                s2_frame = &host_copy;
+            }
+        }
+        if (!crops.empty() && s->stage2->infer_crops(*s2_frame, crops.data(), crops.size(), outs.data(), s2err) == 0) {
             stage2_reads.reserve(crops.size());
             for (size_t i = 0; i < crops.size(); ++i) {
                 float mean = -1, minc = -1;
-                std::string txt = ctc_greedy(outs[i], s->stage2_layout, s->stage2_charset,
-                                              &mean, &minc);
+                std::string txt = (s->stage2_decoder == Stage2Decoder::SlotArgmax)
+                    ? slot_argmax(outs[i], s->stage2_layout, s->stage2_charset,
+                                  s->stage2_pad_char, s->stage2_prob_output, &mean, &minc)
+                    : ctc_greedy(outs[i], s->stage2_layout, s->stage2_charset, &mean, &minc);
                 if (mean < 0 || minc < 0) { stage2_failed = true; break; }
                 Stage2Read r; r.track_id = crops[i].track_id; r.text = std::move(txt);
                 r.mean_conf = mean; r.min_char_conf = minc; r.seq = f.seq;
