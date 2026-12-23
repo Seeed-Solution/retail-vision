@@ -153,6 +153,19 @@
                     "items": { "type": "number", "minimum": 0, "maximum": 1 }
                   }
                 ]
+              },
+              "analyzers": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "config"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "config": { "type": "object" }
+                  }
+                }
               }
             }
           }

@@ -1,0 +1,55 @@
+{
+ "analyzer": "temporal_debounce",
+ "note": "5-of-8 hits trigger debounce_active (with gap in between); misses hold active through cooldown_s boundary (<= 5.0s inclusive), then emit debounce_clear once after expiry.",
+ "config": {
+  "window_size": 8,
+  "min_hits": 5,
+  "min_confidence": 0.35,
+  "cooldown_s": 5.0
+ },
+ "frames": [
+  {"seq": 1, "t": 0.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.5, "class_id": 0}]},
+  {"seq": 2, "t": 1.0, "tracks": []},
+  {"seq": 3, "t": 2.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.6, "class_id": 1}]},
+  {"seq": 4, "t": 3.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.7, "class_id": 0}]},
+  {"seq": 5, "t": 4.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.4, "class_id": 1}]},
+  {"seq": 6, "t": 5.0, "tracks": [
+   {"track_id": 0, "cx": 0.4, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.81234, "class_id": 1},
+   {"track_id": 0, "cx": 0.6, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.2, "class_id": 0},
+   {"track_id": 0, "cx": 0.7, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.55, "class_id": 0}
+  ]},
+  {"seq": 7, "t": 6.0, "tracks": []},
+  {"seq": 8, "t": 7.0, "tracks": []},
+  {"seq": 9, "t": 8.0, "tracks": []},
+  {"seq": 10, "t": 9.0, "tracks": []},
+  {"seq": 11, "t": 11.0, "tracks": []},
+  {"seq": 12, "t": 12.0, "tracks": []},
+  {"seq": 13, "t": 12.01, "tracks": []},
+  {"seq": 14, "t": 15.0, "tracks": []}
+ ],
+ "expect_events": [
+  {
+   "seq": 6,
+   "type": "debounce_active",
+   "track_id": 0,
+   "fields": {
+    "active": true,
+    "consecutive_hits": 4,
+    "hits_in_window": 5,
+    "valid_count": 2,
+    "max_confidence": 0.8123
+   }
+  },
+  {
+   "seq": 13,
+   "type": "debounce_clear",
+   "track_id": 0,
+   "fields": {
+    "active": false,
+    "consecutive_hits": 0,
+    "hits_in_window": 1,
+    "reason": "cooldown_expired"
+   }
+  }
+ ]
+}

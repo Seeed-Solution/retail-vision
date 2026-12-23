@@ -1,0 +1,53 @@
+{
+ "analyzer": "temporal_debounce",
+ "note": "Invalid reconfigure fails and keeps previous active config/state; valid reconfigure resets state cleanly.",
+ "config": {
+  "window_size": 2,
+  "min_hits": 2,
+  "min_confidence": 0.5,
+  "cooldown_s": 5.0
+ },
+ "reconfigure": [
+  {
+   "before_seq": 3,
+   "config": {"window_size": 2, "min_hits": 3},
+   "expect_error": "1 <= min_hits <= window_size"
+  },
+  {
+   "before_seq": 4,
+   "config": {"window_size": 3, "min_hits": 1, "min_confidence": 0.5, "cooldown_s": 1.0}
+  }
+ ],
+ "frames": [
+  {"seq": 1, "t": 0.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 0}]},
+  {"seq": 2, "t": 1.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.9, "class_id": 0}]},
+  {"seq": 3, "t": 2.0, "tracks": []},
+  {"seq": 4, "t": 3.0, "tracks": [{"track_id": 0, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1, "score": 0.8, "class_id": 0}]}
+ ],
+ "expect_events": [
+  {
+   "seq": 2,
+   "type": "debounce_active",
+   "track_id": 0,
+   "fields": {
+    "active": true,
+    "consecutive_hits": 2,
+    "hits_in_window": 2,
+    "valid_count": 1,
+    "max_confidence": 0.9
+   }
+  },
+  {
+   "seq": 4,
+   "type": "debounce_active",
+   "track_id": 0,
+   "fields": {
+    "active": true,
+    "consecutive_hits": 1,
+    "hits_in_window": 1,
+    "valid_count": 1,
+    "max_confidence": 0.8
+   }
+  }
+ ]
+}

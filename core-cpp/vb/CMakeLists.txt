@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(VB_TESTS "Build vb tests and vb_selftest" ON)
+option(VB_BUILD_C_API "Build shared C ABI library libvb_algo_c.so" ON)
 option(VB_WITH_GST "Build the generic GStreamer frame source" OFF)
 option(VB_WITH_JPEG "Snapshot JPEG encoding via libjpeg-turbo" OFF)
 option(VB_WITH_TLS "Report OpenSSL availability (MQTT TLS lands with M1.19)" ON)
@@ -37,6 +38,7 @@ add_library(vb_algo STATIC
     src/analyzers/direction.cpp
     src/analyzers/count_threshold.cpp
     src/analyzers/pose_angle.cpp
+    src/analyzers/temporal_debounce.cpp
 )
 add_library(vb::algo ALIAS vb_algo)
 set_target_properties(vb_algo PROPERTIES EXPORT_NAME algo)
@@ -139,6 +141,7 @@ set(VB_INSTALL_HEADERS
     include/vb/tracker.h
     include/vb/types.h
     include/vb/vb_analyzer_abi.h
+    include/vb/vb_c_api.h
     include/vb/wire.h
 )
 include(CMakePackageConfigHelpers)
@@ -162,6 +165,31 @@ write_basic_package_version_file(
     COMPATIBILITY SameMinorVersion)
 
 install(TARGETS vb_algo EXPORT vbTargets ARCHIVE DESTINATION lib)
+if(VB_BUILD_C_API)
+    set_target_properties(vb_algo PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(vb_algo_c SHARED src/c_api.cpp)
+    target_include_directories(vb_algo_c
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(vb_algo_c PRIVATE vb_algo)
+    if(UNIX AND NOT APPLE)
+        set(_vb_c_map "${CMAKE_CURRENT_SOURCE_DIR}/src/vb_algo_c.map")
+        target_link_options(vb_algo_c PRIVATE
+            "-Wl,--exclude-libs,ALL"
+            "-Wl,--version-script=${_vb_c_map}")
+        set_target_properties(vb_algo_c PROPERTIES LINK_DEPENDS "${_vb_c_map}")
+    endif()
+    set_target_properties(vb_algo_c PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        SOVERSION 1
+        VERSION ${VB_VERSION})
+    install(TARGETS vb_algo_c LIBRARY DESTINATION lib)
+endif()
 install(FILES ${VB_INSTALL_HEADERS} DESTINATION include/vb)
 install(FILES third_party/nlohmann/json.hpp DESTINATION include/vb/third_party/nlohmann)
 install(EXPORT vbTargets NAMESPACE vb:: DESTINATION lib/cmake/vb)
@@ -276,4 +304,17 @@ if(VB_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/analyzers
         $<TARGET_FILE:count_plugin>
         $<TARGET_FILE:count_plugin_bad>)
+
+    add_executable(test_temporal_debounce tests/test_temporal_debounce.cpp)
+    target_link_libraries(test_temporal_debounce PRIVATE vb_algo)
+    add_test(NAME temporal_debounce COMMAND test_temporal_debounce
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/analyzers)
+
+    if(VB_BUILD_C_API)
+        add_executable(test_c_api tests/test_c_api.cpp)
+        target_include_directories(test_c_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        target_link_libraries(test_c_api PRIVATE vb_algo_c)
+        add_test(NAME c_api COMMAND test_c_api
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/analyzers)
+    endif()
 endif()

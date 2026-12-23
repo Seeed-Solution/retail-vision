@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Additive changes (within `vb.config/1` / 0.1.x)
+
+- **Built-in `temporal_debounce` analyzer**: M-of-N sliding-window debouncer
+  (`window_size`, `min_hits`, `min_confidence`, `cooldown_s`, optional
+  `classes`, `zones`, `anchor`) emitting `debounce_active` / `debounce_clear`
+  events, per-track attrs `[active, consecutive_hits, hits_in_window]`, and
+  frame-level `state_json()`. Registered in `BUILTIN_ANALYZERS`.
+- **`vb_config` schema**: optional `streams[].options.analyzers` array
+  documented in `contracts/vb-config.schema.json` (additive only).
+- **Minimal C ABI `libvb_algo_c.so`** (`include/vb/vb_c_api.h`): opaque-handle
+  wrapper exposing `vb_pipe_api_version`, `vb_pipe_create`, `vb_pipe_destroy`,
+  `vb_pipe_reconfigure`, `vb_pipe_step`, `vb_pipe_track_removed`, and
+  `vb_pipe_last_result` with no extra dependencies on `libvb_algo.a`.
+
 ## 0.1.0
 
 First tracked release of the unified vision base (BASE-1, M1.1–M1.26).

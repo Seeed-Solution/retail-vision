@@ -129,6 +129,21 @@
     "unit"
    ]
   },
+  "temporal_debounce": {
+   "debounce_active": [
+    "active",
+    "consecutive_hits",
+    "hits_in_window",
+    "max_confidence",
+    "valid_count"
+   ],
+   "debounce_clear": [
+    "active",
+    "consecutive_hits",
+    "hits_in_window",
+    "reason"
+   ]
+  },
   "zone": {
    "zone_dwell": [
     "class_id",
@@ -984,6 +999,27 @@
        },
        "options": {
         "properties": {
+         "analyzers": {
+          "default": [],
+          "items": {
+           "additionalProperties": false,
+           "properties": {
+            "config": {
+             "type": "object"
+            },
+            "name": {
+             "minLength": 1,
+             "type": "string"
+            }
+           },
+           "required": [
+            "config",
+            "name"
+           ],
+           "type": "object"
+          },
+          "type": "array"
+         },
          "max_fps": {
           "default": 0,
           "minimum": 0,

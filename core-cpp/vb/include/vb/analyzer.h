@@ -56,6 +56,9 @@ public:
     // event seq/wall_ms are those of the frame the removal happened on.
     virtual void on_track_removed(uint32_t track_id, double t_mono_s,
                                   std::vector<AnalyzerEvent>& out) = 0;
+    // Optional frame-level analyzer state as a JSON object string ("" = none).
+    // Appended at the end to preserve existing vtable slot offsets.
+    virtual std::string state_json() const { return {}; }
 };
 
 // Built-in analyzer factory ("line_cross", "zone", ...). Returns nullptr

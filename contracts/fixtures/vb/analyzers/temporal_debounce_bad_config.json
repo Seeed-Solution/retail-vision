@@ -1,0 +1,11 @@
+{
+ "analyzer": "temporal_debounce",
+ "note": "min_hits > window_size must be rejected.",
+ "config": {
+  "window_size": 4,
+  "min_hits": 5
+ },
+ "expect_configure_error": "1 <= min_hits <= window_size",
+ "frames": [],
+ "expect_events": []
+}

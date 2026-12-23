@@ -1,5 +1,6 @@
 // Shared helpers for the §6.2.5 motion analyzers (spec BASE-1, M1.16/M1.17).
 #include <algorithm>
+#include <cmath>
 
 #include "analyzers/motion_util.h"
 
@@ -31,6 +32,10 @@ bool parse_zones(const Json& j, const char* who, std::vector<ZoneCfg>& out,
             return false;
         }
         ZoneCfg z;
+        if (!zj.at("id").is_string()) {
+            err = std::string(who) + ": zone id must be a string";
+            return false;
+        }
         z.id = zj.at("id").get<std::string>();
         if (z.id.empty() || z.id.size() > 32) {
             err = std::string(who) + ": zone id must be 1..32 chars";
@@ -49,7 +54,8 @@ bool parse_zones(const Json& j, const char* who, std::vector<ZoneCfg>& out,
         }
         for (const auto& p : poly) {
             if (!p.is_array() || p.size() != 2 || !p[0].is_number() ||
-                !p[1].is_number() || p[0].get<double>() < 0 ||
+                !p[1].is_number() || !std::isfinite(p[0].get<double>()) ||
+                !std::isfinite(p[1].get<double>()) || p[0].get<double>() < 0 ||
                 p[0].get<double>() > 1 || p[1].get<double>() < 0 ||
                 p[1].get<double>() > 1) {
                 err = std::string(who) +
