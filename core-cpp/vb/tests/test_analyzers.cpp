@@ -22,6 +22,7 @@ const char* kLineFixtures[] = {
     "line_cross_min_frames.json",  // noise in the first frames is not counted
     "line_cross_min_travel.json",  // jitter around the line is not counted
     "line_cross_b4_coasting.json", // B4: coasting frame uses the last associated det
+    "line_cross_low_fps.json",     // a large size change at 2 fps is real motion
 };
 const char* kZoneFixtures[] = {
     "zone_basic.json",
