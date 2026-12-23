@@ -2,12 +2,13 @@
 
 Runs all Golden Fixtures present on main for:
   - temporal_debounce (portable reference vectors + optional live smoother.py check)
+  - slot_coverage (all Golden Fixtures + un-tracked C ABI smoke test)
   - line_cross
   - zone
   - count_threshold
   - dwell, speed, direction, pose_angle
 Also checks exact buffer-length semantics, empty last_result error, exported
-ELF symbol allowlist (Linux), and confirms slot_coverage is absent on main.
+ELF symbol allowlist (Linux), and confirms stage2 is absent on main.
 """
 from __future__ import annotations
 
@@ -280,11 +281,47 @@ def test_golden_fixture_ctypes_parity(lib: ctypes.CDLL, fixture_path: Path) -> N
     _run_fixture(lib, fixture_path)
 
 
-def test_api_version_and_slot_coverage_absent(lib: ctypes.CDLL) -> None:
+def test_api_version_and_stage2_absent(lib: ctypes.CDLL) -> None:
     assert lib.vb_pipe_api_version() == 1
-    pipe, err = _create(lib, {"analyzers": [{"name": "slot_coverage", "config": {}}]})
+    pipe, err = _create(lib, {"analyzers": [{"name": "stage2", "config": {}}]})
     assert pipe is None
     assert "unknown analyzer" in err
+
+
+def test_slot_coverage_without_tracker(lib: ctypes.CDLL) -> None:
+    pipe, err = _create(lib, {
+        "tracker": {"enabled": False},
+        "analyzers": [{
+            "name": "slot_coverage",
+            "config": {
+                "occupied_ratio": 0.4,
+                "free_ratio": 0.2,
+                "hold_s": 0.0,
+                "slots": [{"id": "A1", "polygon": [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]}],
+            },
+        }],
+    })
+    assert pipe is not None, err
+    try:
+        meta = VbCFrameMeta(seq=1, wall_ms=0.0, t_mono_s=0.0,
+                            src_w=1000, src_h=1000, model_w=1000, model_h=1000, align=0)
+        det = VbCDet(track_id=99, cx=0.5, cy=0.2, w=0.4, h=1.2, score=0.9, class_id=0)
+        res = _step(lib, pipe, meta, [det])
+        assert res["events"] == [{
+            "seq": 1,
+            "analyzer": "slot_coverage",
+            "type": "slot_change",
+            "track_id": 0,
+            "fields": {
+                "slot_id": "A1",
+                "prev_state": "unknown",
+                "state": "occupied",
+                "coverage": pytest.approx(0.4444444477558136, abs=1e-6),
+            },
+        }]
+        assert "slot_coverage" not in res["states"]
+    finally:
+        lib.vb_pipe_destroy(pipe)
 
 
 def test_exported_symbols_allowlist(lib_path: Path) -> None:

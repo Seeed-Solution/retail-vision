@@ -109,6 +109,14 @@
     "score"
    ]
   },
+  "slot_coverage": {
+   "slot_change": [
+    "coverage",
+    "prev_state",
+    "slot_id",
+    "state"
+   ]
+  },
   "speed": {
    "speed_normal": [
     "speed",

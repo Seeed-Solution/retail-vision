@@ -59,11 +59,56 @@ void test_create_validation() {
               R"({"pretracked":true,"tracker":{"enabled":true},"analyzers":[]})",
               err, sizeof(err)) == nullptr);
     // Unknown analyzer / duplicate analyzer rejected.
-    CHECK(vb_pipe_create(R"({"analyzers":[{"name":"slot_coverage","config":{}}]})",
+    CHECK(vb_pipe_create(R"({"analyzers":[{"name":"stage2","config":{}}]})",
                          err, sizeof(err)) == nullptr);
     CHECK(vb_pipe_create(
               R"({"analyzers":[{"name":"temporal_debounce","config":{}},{"name":"temporal_debounce","config":{}}]})",
               err, sizeof(err)) == nullptr);
+    // Built-in slot_coverage works with tracker.enabled=false and pretracked=false.
+    {
+        const char* scfg = R"({
+          "tracker": {"enabled": false},
+          "analyzers": [{
+            "name": "slot_coverage",
+            "config": {
+              "occupied_ratio": 0.4,
+              "free_ratio": 0.2,
+              "hold_s": 0.0,
+              "slots": [{"id": "A1", "polygon": [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]}]
+            }
+          }]
+        })";
+        vb_pipe* sp = vb_pipe_create(scfg, err, sizeof(err));
+        CHECK(sp != nullptr);
+        vb_c_frame_meta sm{};
+        sm.seq = 1;
+        sm.wall_ms = 0.0;
+        sm.t_mono_s = 0.0;
+        sm.src_w = 1000;
+        sm.src_h = 1000;
+        sm.model_w = 1000;
+        sm.model_h = 1000;
+        sm.align = 0;
+        vb_c_det sd{};
+        sd.cx = 0.5f;
+        sd.cy = 0.2f;
+        sd.w = 0.4f;
+        sd.h = 1.2f;
+        sd.score = 0.9f;
+        sd.class_id = 0;
+        char out[4096] = {0};
+        size_t out_len = 0;
+        CHECK(vb_pipe_step(sp, &sm, &sd, 1, out, sizeof(out), &out_len,
+                           err, sizeof(err)) == VB_C_OK);
+        const Json sj = Json::parse(std::string(out, out_len));
+        CHECK(sj.at("events").size() == 1);
+        CHECK(sj.at("events")[0].at("type") == "slot_change");
+        CHECK(sj.at("events")[0].at("track_id") == 0);
+        CHECK(sj.at("events")[0].at("fields").at("state") == "occupied");
+        CHECK(sj.at("states").count("slot_coverage") == 0);
+        vb_pipe_destroy(sp);
+    }
+
     // Multi-stream vb.config/1 rejected even when root analyzers array is set.
     CHECK(vb_pipe_create(R"({"streams":[{},{}]})", err, sizeof(err)) == nullptr);
     CHECK(vb_pipe_create(R"({"analyzers":[],"streams":[{},{}]})",
