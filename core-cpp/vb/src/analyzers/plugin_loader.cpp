@@ -16,6 +16,7 @@
 #include "dwell.h"
 #include "line_cross.h"
 #include "pose_angle.h"
+#include "slot_coverage.h"
 #include "speed.h"
 #include "temporal_debounce.h"
 #include "zone.h"
@@ -223,6 +224,7 @@ std::unique_ptr<Analyzer> create_analyzer(const std::string& name, std::string& 
     if (name == "direction") return make_direction_analyzer();
     if (name == "count_threshold") return make_count_threshold_analyzer();
     if (name == "pose_angle") return make_pose_angle_analyzer();
+    if (name == "slot_coverage") return make_slot_coverage_analyzer();
     if (name == "temporal_debounce") return make_temporal_debounce_analyzer();
     err = "unknown analyzer: " + name;
     return nullptr;

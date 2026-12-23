@@ -38,6 +38,7 @@ add_library(vb_algo STATIC
     src/analyzers/direction.cpp
     src/analyzers/count_threshold.cpp
     src/analyzers/pose_angle.cpp
+    src/analyzers/slot_coverage.cpp
     src/analyzers/temporal_debounce.cpp
 )
 add_library(vb::algo ALIAS vb_algo)
@@ -304,6 +305,11 @@ if(VB_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/analyzers
         $<TARGET_FILE:count_plugin>
         $<TARGET_FILE:count_plugin_bad>)
+
+    add_executable(test_slot tests/test_slot.cpp)
+    target_link_libraries(test_slot PRIVATE vb_algo)
+    add_test(NAME slot COMMAND test_slot
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/analyzers)
 
     add_executable(test_temporal_debounce tests/test_temporal_debounce.cpp)
     target_link_libraries(test_temporal_debounce PRIVATE vb_algo)

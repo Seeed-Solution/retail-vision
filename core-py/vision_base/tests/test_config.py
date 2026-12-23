@@ -116,7 +116,7 @@ def test_runtime_config_has_no_streams():
 
 
 
-@pytest.mark.parametrize("name", ["slot_coverage", "stage2", "text_vote"])
+@pytest.mark.parametrize("name", ["stage2", "text_vote"])
 def test_unimplemented_builtin_analyzer_is_rejected_at_load(tmp_path, name):
     raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
     raw["streams"] = [{"stream_id": "cam", "url": "synthetic://0",

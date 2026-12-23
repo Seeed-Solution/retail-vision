@@ -4,6 +4,13 @@
 
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
+- **Built-in `slot_coverage` analyzer**: convex-polygon parking-slot
+  occupancy analyzer using the lower half of detection boxes with hysteresis,
+  per-slot/global hold timers (`hold_s`, `occupied_hold_s`, `free_hold_s`),
+  strict integer `classes` validation, and transactional reconfigure
+  preserving matching slot state. Emits `slot_change` events
+  (`slot_id`, `prev_state`, `state`, `coverage`). Registered in
+  `BUILTIN_ANALYZERS`; adds convex geometry helpers to `include/vb/geom2d.h`.
 - **Built-in `temporal_debounce` analyzer**: M-of-N sliding-window debouncer
   (`window_size`, `min_hits`, `min_confidence`, `cooldown_s`, optional
   `classes`, `zones`, `anchor`) emitting `debounce_active` / `debounce_clear`
