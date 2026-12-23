@@ -5,9 +5,13 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <onnxruntime_c_api.h>
 
 #include "vb/backend.h"
+
+// Forward-declare ORT C structs so test targets that include this header for
+// inline helpers (e.g. test_sources) do not need ORT headers on their path.
+struct OrtApi;
+struct OrtEnv;
 
 namespace vb {
 
