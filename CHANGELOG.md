@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### retail_core 0.2.1
+
+- **`retail_core.native.NativeVideoSource`**: newest frame at the original
+  resolution (BGR), decoded by Rockchip MPP or OpenCV/FFmpeg. A lost stream is
+  reopened with the same decoder; only a decoder that does not work triggers the
+  fallback, and `status()` reports the decoder in use and the reason.
+- `NativeVideoSource` falls back to the CPU when MPP fails to initialise. It
+  used to treat that as a lost stream and reconnect forever.
+- `gstreamer_mpp` moved from `backends/rknn/video_mpp.py` to
+  `retail_core/video_mpp.py`, so the package can be installed without the
+  top-level `backends` package. `backends.rknn` still registers it.
+- Stream credentials no longer appear in logs, status or error messages of the
+  Python video sources; URLs are reduced to scheme and host.
+- `numpy` is now a declared dependency.
+
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
 - **Two-stage text recognition**: the `stage2` stream analyzer crops each

@@ -3,7 +3,11 @@
 The pipeline shape (rtspsrc -> depay -> parse -> decoder -> RGB appsink) and
 the software-decode fallback are identical on every platform; only the
 hardware decoder element differs, so backends register theirs by name with
-`register_source`. Rockchip's mppvideodec lives in backends/rknn/video_mpp.py.
+`register_source`. Rockchip's mppvideodec lives in video_mpp.py and registers
+itself when imported.
+
+Every source letterboxes to the model input by default. Two-stage models that
+crop from the original picture use `retail_core.native` instead.
 
 Adapted from the fall-detection RKNN runtime. The OpenCV/FFmpeg fallback of
 that implementation was replaced by a GStreamer software path so the image
@@ -20,10 +24,41 @@ cv2 lazily, so nothing changes for the RK boards.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
+from urllib.parse import unquote
 
 import numpy as np
+
+
+def redact_url(url):
+    """Reduce a stream URL to scheme and host.
+
+    Cameras take credentials in the user info, the path or the query, and
+    passwords may contain an unescaped "/" or "@". Only the host is kept, and
+    not even that when it cannot be told apart from a password.
+    """
+    scheme, sep, rest = str(url).partition("://")
+    if not sep:
+        return str(url)
+    authority, _, tail = rest.partition("/")
+    if "@" in tail:
+        return f"{scheme}://<redacted>"
+    return f"{scheme}://{authority.rpartition('@')[2].partition('?')[0]}"
+
+
+def scrub(text, url):
+    """Remove the stream URL, any other URL and the credentials from a message."""
+    url = str(url)
+    text = str(text).replace(url, redact_url(url))
+    text = re.sub(r"\w+://[^\s\"'<>]+", lambda m: redact_url(m.group()), text)
+    user_info = url.partition("://")[2].rpartition("@")[0]
+    password = user_info.partition(":")[2]
+    for secret in (user_info, unquote(user_info), password, unquote(password)):
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return text
 
 
 def aspect_fit_geometry(source_w: int, source_h: int, size: int = 640):
@@ -128,7 +163,8 @@ class _GstBase:
             return None
         if message.type == self.Gst.MessageType.ERROR:
             error, debug = message.parse_error()
-            return RuntimeError(f"{self.backend_name} error: {error}; {debug or ''}")
+            return RuntimeError(scrub(f"{self.backend_name} error: {error}; {debug or ''}",
+                                      self.url))
         return RuntimeError(f"{self.backend_name} stream reached EOS")
 
     def _pull(self):
@@ -248,9 +284,13 @@ class OpenCVFFmpeg:
     backend_name = "cv2_ffmpeg"
 
     def __init__(self, url, size=640, transport="tcp", read_timeout_ms=5000,
-                 reopen_delay_ms=1000, read_failure_limit=10, **_):
+                 reopen_delay_ms=1000, read_failure_limit=10, native=False,
+                 loop_file=False, **_):
         self.url = url
         self.size = int(size)
+        self.native = bool(native)  # original-resolution BGR, no letterbox
+        self.loop_file = bool(loop_file)
+        self.opened = 0
         self.transport = str(transport).lower()
         self.read_timeout = max(0.05, int(read_timeout_ms) / 1000.0)
         self.reopen_delay = max(0.05, int(reopen_delay_ms) / 1000.0)
@@ -312,10 +352,14 @@ class OpenCVFFmpeg:
                     time.sleep(self.reopen_delay)
                     continue
                 failures = 0
-                print(f"[video] cv2_ffmpeg opened {self.url}", flush=True)
+                self.opened += 1
+                print(f"[video] cv2_ffmpeg opened {redact_url(self.url)}", flush=True)
             ok, frame = self._cap.read()
             if not ok or frame is None:
                 failures += 1
+                if self.loop_file and failures == 1:
+                    self._cap.set(self._cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
                 if failures >= self.read_failure_limit:
                     print(f"[video] cv2_ffmpeg reopening after {failures} "
                           f"failed reads", flush=True)
@@ -324,9 +368,10 @@ class OpenCVFFmpeg:
                     time.sleep(self.reopen_delay)
                 continue
             failures = 0
-            letterboxed = self._letterbox(frame)
+            if not self.native:
+                frame = self._letterbox(frame)
             with self._cond:
-                self._frame = letterboxed
+                self._frame = frame
                 self._seq += 1
                 self._cond.notify_all()
         cap, self._cap = self._cap, None
