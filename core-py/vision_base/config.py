@@ -163,7 +163,7 @@ BUILTIN_ANALYZERS = frozenset({
 })
 # Backends that also implement top-left letterboxing; others only do center.
 # Mirrors align_supported() in core-cpp/vb/src/runtime.cpp.
-TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn"})
+TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn", "trt"})
 
 
 def _check_options(options: dict, path: str) -> None:

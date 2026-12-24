@@ -92,9 +92,9 @@ Both are per-stream analyzers, and `text_vote` requires `stage2`:
   `charset[0]`. `decoder: "slot_argmax"` reads one character per output slot, so
   repeated characters survive; `pad_char` marks empty slots.
 - `prob_output: true` means the model already applies softmax.
-- `backend: ""` runs on the detection backend, `"cpu"` on ONNX Runtime. The cpu
-  and rknn backends implement `stage2`; the others reject it when the stream is
-  added.
+- `backend: ""` runs on the detection backend, `"cpu"` on ONNX Runtime. The cpu,
+  rknn and trt backends implement `stage2`; the others reject it when the stream
+  is added.
 - A top-level `stage2` block with the same keys enables
   `RuntimeClient.infer_image()` for single JPEGs.
 

@@ -189,12 +189,13 @@ std::string py_repr(const Json& v) {
     return json_dump(v);
 }
 
-// cpu and rknn letterbox either way; the remaining backends (hailo,
+// cpu, rknn and trt letterbox either way; the remaining backends (hailo,
 // synthetic) are fixed to center. Mirrors TOP_LEFT_BACKENDS in
 // vision_base/config.py.
 bool align_supported(const std::string& backend, const std::string& align) {
     return align == "center" ||
-           (align == "top_left" && (backend == "cpu" || backend == "rknn"));
+           (align == "top_left" &&
+            (backend == "cpu" || backend == "rknn" || backend == "trt"));
 }
 
 bool check_supported_values(const Json& j, std::string& err) {

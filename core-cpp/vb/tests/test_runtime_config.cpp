@@ -24,7 +24,7 @@ int main() {
 
     CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "align": "top_left"}})"),
                 "backend.align: 'top_left' is not supported by backend 'synthetic'");
-    for (const char* name : {"cpu", "rknn"})
+    for (const char* name : {"cpu", "rknn", "trt"})
         CHECK_STREQ(load_err((std::string(R"({"backend": {"align": "top_left", "name": ")") +
                               name + "\"}}").c_str()), "");
     CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "nms_threshold": 0.5}})"),
