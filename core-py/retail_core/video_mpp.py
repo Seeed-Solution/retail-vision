@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from retail_core.video import (_GstBase, aspect_fit_geometry,
-                               copy_strided_rgb_to_letterbox, pad_scaled_rgb,
-                               register_source, resize_nearest)
+from .video import (_GstBase, aspect_fit_geometry, copy_strided_rgb_to_letterbox,
+                    pad_scaled_rgb, register_source, resize_nearest)
 
 
 class GStreamerMPP(_GstBase):
