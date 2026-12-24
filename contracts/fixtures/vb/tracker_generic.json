@@ -56,6 +56,14 @@
    "expect": [{"frame": 0, "track_ids": [1]}, {"frame": 1, "track_ids": [1]}, {"frame": 2, "track_ids": [1]}, {"frame": 3, "track_ids": [2]}]
   },
   {
+   "name": "velocity_uses_time_since_last_seen",
+   "description": "0.02 per frame, seen on frames 0, 3 and 10. The step from 0 to 3 spans three frames; dividing it by one frame overshoots the prediction and gives frame 10 a new id.",
+   "config": {},
+   "fps": 30,
+   "frames": [[[0.9, 0.5, 0.1, 0.1, 0.9, 0]], [], [], [[0.84, 0.5, 0.1, 0.1, 0.9, 0]], [], [], [], [], [], [], [[0.7, 0.5, 0.1, 0.1, 0.9, 0]]],
+   "expect": [{"frame": 3, "track_ids": [1]}, {"frame": 10, "track_ids": [1]}]
+  },
+  {
    "name": "max_lost_s_time_based_removal",
    "config": {"max_misses": 100, "max_lost_s": 0.3},
    "fps": 10,
