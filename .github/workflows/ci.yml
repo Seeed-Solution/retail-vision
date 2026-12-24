@@ -41,6 +41,11 @@ jobs:
           assert "gstreamer_soft" in video.available_sources()
           PY
 
+      - name: Original-resolution source (needs OpenCV)
+        run: |
+          pip install opencv-python-headless
+          PYTHONPATH=core-py python -m pytest core-py/retail_core/tests/test_native_source.py -q
+
   core-cpp:
     name: core-cpp (shared logic)
     runs-on: ubuntu-latest

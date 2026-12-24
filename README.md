@@ -99,7 +99,7 @@ backend/              the analytics stack: broker, InfluxDB, Grafana, heatmap,
 contracts/            vision-payload.schema.json + a dependency-free validator
 core-py/retail_core/  tracker · dwell · zone_metrics · payload · publisher · video
 core-cpp/             person_tracker · zone_metrics · mqtt_payload · geometry
-backends/rknn/        RKNN Lite detector + mppvideodec source          (Python)
+backends/rknn/        RKNN Lite detector                               (Python)
 backends/tensorrt/    TensorRT via ctypes over libcudart               (Python)
 backends/hailo/       hailonet detector + GStreamer                    (C++)
 boards/               config and models only — no code
@@ -107,6 +107,28 @@ boards/               config and models only — no code
 
 A backend implements exactly two things: a frame source, and
 `detect(frame) -> [DetectionBox]`.
+
+### Using only the video input
+
+Applications that crop from the original picture and run a second model (OCR,
+face attributes) can install `retail_core` and take frames at the resolution of
+the stream:
+
+```bash
+pip install opencv-python-headless
+pip install --no-deps "https://github.com/Seeed-Solution/retail-vision/archive/<commit>.tar.gz"
+```
+
+```python
+from retail_core.native import NativeVideoSource
+
+source = NativeVideoSource("rtsp://<camera>/<path>")
+frame = source.read()     # newest BGR frame, or None if there is no new one
+print(source.status())    # decoder in use, fallback reason, reconnects
+```
+
+Rockchip boards decode with MPP when `/dev/mpp_service`, PyGObject and the
+`mppvideodec` plugin are present. Everything else uses OpenCV/FFmpeg on the CPU.
 
 ### Why the split is drawn here
 
