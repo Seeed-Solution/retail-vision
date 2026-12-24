@@ -252,6 +252,7 @@ def test_unsupported_non_default_value_is_rejected(tmp_path, section, key, value
 
 @pytest.mark.parametrize("backend,align,ok", [
     ("cpu", "top_left", True), ("rknn", "top_left", True),
+    ("trt", "top_left", True), ("trt", "center", True),
     ("hailo", "center", True), ("hailo", "top_left", False)])
 def test_align_support_depends_on_backend(tmp_path, backend, align, ok):
     raw = json.loads((FIXTURES / "config_valid/full.json").read_text())

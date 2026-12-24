@@ -10,6 +10,9 @@
   `stage2_ready`. Decoders: `ctc` (default) and `slot_argmax` (fixed slots, with
   `pad_char` and `prob_output`). `backend: "cpu"` runs recognition on ONNX
   Runtime while detection stays on the NPU.
+- **`trt` backend** (NVIDIA Jetson): NVDEC source, CUDA preprocessing, TensorRT
+  detection and `stage2`, `align` `center` / `top_left`.
+  `docker/base-jetson.Dockerfile` packages a `vb-runtime` built on the device.
 - **Built-in `text_vote` analyzer**: per-track voting and de-duplication of
   `stage2` text.
 - **`backend.decoder.grid_center_activation`** (`sigmoid` / `none`) for YOLOX
