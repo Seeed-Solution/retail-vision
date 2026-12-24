@@ -189,7 +189,7 @@ public:
             out.dets.push_back(d);
         }
         note_dropped(err, "yolov8 decoder", dropped);
-        nms(out.dets, out.kpts, nms_th, true);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
         return true;
     }
 
@@ -344,7 +344,7 @@ public:
             }
         }
         note_dropped(err, "yolov8_dfl decoder", dropped);
-        nms(out.dets, out.kpts, nms_th, true);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
         return true;
     }
 
@@ -498,7 +498,7 @@ private:
             out.dets.push_back(det);
         }
         note_dropped(err, "yolo_pose decoder", dropped);
-        nms(out.dets, out.kpts, nms_th, true);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
         return true;
     }
 
@@ -669,7 +669,7 @@ private:
             }
         }
         note_dropped(err, "yolo_pose decoder", dropped);
-        nms(out.dets, out.kpts, nms_th, true);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
         return true;
     }
 

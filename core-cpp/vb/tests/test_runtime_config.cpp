@@ -34,5 +34,17 @@ int main() {
                              "native": {"jpeg_quality": 90}})"),
                 "native.jpeg_quality: 90 is not supported by this vb-runtime "
                 "(only 85)");
+
+    // decoder.class_groups also reaches the tracker
+    std::string err;
+    const auto cfg = RuntimeConfig::from_json(
+        json_parse(R"({"backend": {"name": "synthetic", "decoder":
+                       {"type": "yolox", "class_groups": [[2, 5, 7]]}}})"), err, false);
+    CHECK_STREQ(err, "");
+    CHECK(cfg.tracker.class_groups == (ClassGroups{{2, 5, 7}}));
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "decoder":
+                              {"type": "yolox", "class_groups": [[2]]}}})"),
+                "backend.decoder: class_groups must be an array of disjoint groups of at "
+                "least two class ids in 0..79");
     return 0;
 }

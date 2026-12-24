@@ -701,6 +701,21 @@
       "decoder": {
        "additionalProperties": false,
        "properties": {
+        "class_groups": {
+         "default": null,
+         "items": {
+          "items": {
+           "minimum": 0,
+           "type": "integer"
+          },
+          "minItems": 2,
+          "type": "array"
+         },
+         "type": [
+          "array",
+          "null"
+         ]
+        },
         "grid_center_activation": {
          "default": "sigmoid",
          "enum": [

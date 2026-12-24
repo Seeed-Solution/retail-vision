@@ -10,11 +10,12 @@
 
 namespace vb {
 
-// Greedy NMS by descending score; class_aware = per-class suppression.
+// Greedy NMS by descending score; class_aware = per-class suppression, where
+// the members of one entry of `groups` count as the same class.
 // Detection kpt slices (kpt_offset/kpt_count) are compacted along with the
 // kept detections.
 void nms(std::vector<Detection>& dets, std::vector<Keypoint>& kpts, float iou,
-         bool class_aware);
+         bool class_aware, const ClassGroups& groups = {});
 
 // YOLOX head decode. `out` is the [1, n_anchors, 5 + n_cls] output tensor
 // (row-major, batch 1): rows are x1, y1, x2, y2, obj, cls[0..n_cls) in model

@@ -313,6 +313,12 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
         c.open_timeout_s = read_dbl("open_timeout_s", 5.0);
         c.reconnect_delay_s = std::max(0.0, read_dbl("reconnect_delay_s", 1.0));
         c.status_interval_s = std::max(0.2, read_dbl("status_interval_s", 1.0));
+        // One key drives both NMS (inside the decoder) and the tracker.
+        auto dec = backend.find("decoder");
+        if (dec != backend.end() && dec->is_object() &&
+            !parse_class_groups(*dec, dec->value("num_classes", 80), "backend.decoder",
+                                c.tracker.class_groups, err))
+            return c;
         auto tr = j.find("tracker");
         if (tr != j.end() && tr->is_object()) {
             // §6.6: tracker.enabled is the single key config.py validates

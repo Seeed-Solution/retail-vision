@@ -71,6 +71,22 @@ turns a swapped or truncated file into a clear error. A new accelerator is a
 new `core-cpp/vb/backends/<platform>/` adapter implementing the inference and
 frame-source contracts; everything above layer 5 is untouched.
 
+### Classes that name the same object
+
+COCO models often report one vehicle as both `car` and `truck`, or switch between
+them from frame to frame. NMS and the tracker work per class, so such a vehicle
+gets two track ids and is counted twice. List the classes as one group:
+
+```json
+"decoder": {"type": "yolox", "class_groups": [[2, 5, 7]]}
+```
+
+Members of a group share NMS, and a track keeps its id when its class changes
+inside the group. Classes outside it (a motorcycle next to a car) are not
+affected. Without the key nothing changes. Events carry the class of the frame
+they were raised on. The C ABI has no decoder, so there the key is
+`tracker.class_groups`.
+
 ### Two-stage text recognition
 
 `stage2` crops each tracked detection and runs a second, text-recognition model;

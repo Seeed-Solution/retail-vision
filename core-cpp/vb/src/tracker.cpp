@@ -48,7 +48,9 @@ float iou(const Detection& a, const Detection& b) {
 
 float eligible_pass1_iou(const Detection& pred, const Detection& det,
                          const TrackerConfig& cfg) {
-    if (cfg.class_aware && pred.class_id != det.class_id) return -1.0f;
+    if (cfg.class_aware &&
+        !same_class_group(pred.class_id, det.class_id, cfg.class_groups))
+        return -1.0f;
     const float v = iou(pred, det);
     // Negated comparisons fail closed on NaN thresholds or values.
     if (!std::isfinite(v) || !(v > cfg.iou_threshold)) return -1.0f;
@@ -311,7 +313,8 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
     };
 
     auto class_ok = [this](const Detection& a, const Detection& b) {
-        return !cfg_.class_aware || a.class_id == b.class_id;
+        return !cfg_.class_aware ||
+               same_class_group(a.class_id, b.class_id, cfg_.class_groups);
     };
 
     // Pass 1: IoU on velocity-predicted boxes, solved per connected component

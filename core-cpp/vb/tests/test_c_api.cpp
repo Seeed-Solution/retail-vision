@@ -277,6 +277,28 @@ void test_vb_config_and_buffer_retry() {
     vb_pipe_destroy(p);
 }
 
+void test_tracker_class_groups() {
+    char err[256] = {0};
+    for (bool grouped : {false, true}) {
+        const std::string cfg = std::string(R"({"tracker":{"enabled":true)") +
+                                (grouped ? R"(,"class_groups":[[2,5,7]])" : "") + "}}";
+        vb_pipe* p = vb_pipe_create(cfg.c_str(), err, sizeof(err));
+        CHECK(p != nullptr);
+        vb_c_det det{};
+        det.cx = det.cy = 0.5f;
+        det.w = det.h = 0.1f;
+        det.score = 0.85f;
+        det.class_id = 2;
+        step_ok(p, make_meta(1, 0.0), {det});
+        det.class_id = 7;
+        const Json j = Json::parse(step_ok(p, make_meta(2, 0.1), {det}));
+        CHECK(j.at("tracks").size() == (grouped ? 1u : 2u));
+        vb_pipe_destroy(p);
+    }
+    CHECK(vb_pipe_create(R"({"tracker":{"class_groups":[[2]]}})", err, sizeof(err)) == nullptr);
+    CHECK(std::string(err).find("tracker: class_groups must be") != std::string::npos);
+}
+
 void test_tracker_and_removed_buffer() {
     char err[256] = {0};
     vb_pipe* p = vb_pipe_create(
@@ -336,6 +358,7 @@ int main(int argc, char** argv) {
     (void)argv;
     test_create_validation();
     test_vb_config_and_buffer_retry();
+    test_tracker_class_groups();
     test_tracker_and_removed_buffer();
     std::printf("c_api: all OK\n");
     return 0;

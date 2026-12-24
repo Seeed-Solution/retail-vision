@@ -29,6 +29,7 @@ vb::TrackerConfig config_from_json(const vb::Json& j) {
     if (j.contains("max_lost_s")) c.max_lost_s = j.at("max_lost_s").get<float>();
     if (j.contains("min_hits")) c.min_hits = j.at("min_hits").get<int>();
     if (j.contains("class_aware")) c.class_aware = j.at("class_aware").get<bool>();
+    if (j.contains("class_groups")) c.class_groups = j.at("class_groups").get<vb::ClassGroups>();
     if (j.contains("anchor") && j.at("anchor").get<std::string>() == "bottom_center") {
         c.anchor = vb::TrackerConfig::BottomCenter;
     }

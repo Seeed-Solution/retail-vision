@@ -324,6 +324,10 @@ if(VB_TESTS)
     add_test(NAME text_match_de_fixture COMMAND vb_selftest textmatch
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb/text_match_de.json)
 
+    add_executable(test_class_groups tests/test_class_groups.cpp)
+    target_link_libraries(test_class_groups PRIVATE vb_algo)
+    add_test(NAME class_groups COMMAND test_class_groups)
+
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE vb_core)
     add_test(NAME stage2 COMMAND test_stage2)

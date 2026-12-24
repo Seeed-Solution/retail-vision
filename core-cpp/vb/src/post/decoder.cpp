@@ -1,4 +1,5 @@
 // Decoder selection factory (spec BASE-1 §6.11, M1.15).
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -80,7 +81,7 @@ public:
         out.dets.clear();
         out.kpts.clear();
         yolox_decode(data, anchors, nc, model_w, model_h, score, out.dets);
-        nms(out.dets, out.kpts, nms_th, true);
+        nms(out.dets, out.kpts, nms_th, true, spec_.class_groups);
         return true;
     }
 
@@ -184,6 +185,11 @@ bool parse_spec(const Json& j, DecodeSpec& s, std::string& err) {
             s.strides.push_back(v.get<int>());
         }
     }
+    if (!parse_class_groups(j, s.num_classes, "decoder", s.class_groups, err)) return false;
+    if (!s.class_groups.empty() && (s.type == "classify" || s.type == "raw")) {
+        err = "decoder: class_groups only applies to detection decoders";
+        return false;
+    }
     auto sm = j.find("softmax");
     if (sm != j.end() && !sm->is_null()) {
         if (!sm->is_boolean()) {
@@ -214,6 +220,41 @@ bool parse_spec(const Json& j, DecodeSpec& s, std::string& err) {
 }
 
 }  // namespace
+
+bool parse_class_groups(const Json& owner, int num_classes, const std::string& path,
+                        ClassGroups& out, std::string& err) {
+    out.clear();
+    auto it = owner.find("class_groups");
+    if (it == owner.end() || it->is_null()) return true;
+    const std::string bad = path + ": class_groups must be an array of disjoint groups "
+                            "of at least two class ids in 0.." + std::to_string(num_classes - 1);
+    if (!it->is_array()) {
+        err = bad;
+        return false;
+    }
+    ClassGroups groups;
+    std::vector<int> seen;
+    for (const auto& gj : *it) {
+        if (!gj.is_array() || gj.size() < 2) {
+            err = bad;
+            return false;
+        }
+        std::vector<int> g;
+        for (const auto& v : gj) {
+            if (!v.is_number_integer() || v.get<double>() < 0 ||
+                v.get<double>() >= num_classes ||
+                std::find(seen.begin(), seen.end(), v.get<int>()) != seen.end()) {
+                err = bad;
+                return false;
+            }
+            g.push_back(v.get<int>());
+            seen.push_back(g.back());
+        }
+        groups.push_back(std::move(g));
+    }
+    out = std::move(groups);
+    return true;
+}
 
 // Implemented in yolov8_decode.cpp / classify.cpp.
 std::unique_ptr<Decoder> make_yolov8_decoder(DecodeSpec s);
