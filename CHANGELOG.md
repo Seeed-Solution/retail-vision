@@ -16,6 +16,14 @@
 - Stream credentials no longer appear in logs, status or error messages of the
   Python video sources; URLs are reduced to scheme and host.
 - `numpy` is now a declared dependency.
+- **Speed after missed frames**: `PersonTracker` (`core-py/retail_core/tracker.py`
+  and `core-cpp/person_tracker.cpp`) divided the displacement since the last
+  detection by one frame interval instead of the time since that detection, so
+  the speed was too high by the size of the gap. `speed_m_s` and `avg_velocity`
+  are lower where detections are missed. Track ids can change, and with them
+  `entry_count` when no entry line is set. Slow people are no longer read as
+  moving, so `engaged_count` can be higher. Do not compare values from before and
+  after the update.
 
 ### Fixes
 

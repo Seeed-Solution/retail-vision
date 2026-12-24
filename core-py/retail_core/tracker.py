@@ -104,7 +104,6 @@ class PersonTracker:
         self.config = config or TrackerConfig()
         self.tracks = {}
         self._next_id = 0
-        self._last_update = 0.0
         self.entry_count = 0
         self.exit_count = 0
         self.on_track_removed = on_track_removed
@@ -241,8 +240,6 @@ class PersonTracker:
                 exited_at_edge=self._near_edge(tr.detection)))
 
     def update(self, detections, now):
-        dt = (now - self._last_update) if self._last_update > 0 else 0.0
-        self._last_update = now
         matches = self._match(detections)
         matched_ids = set()
         det_matched = [False] * len(detections)
@@ -251,7 +248,9 @@ class PersonTracker:
             matched_ids.add(tid)
             tr = self.tracks[tid]
             new_det = detections[di]
-            self._update_velocity(tr, new_det, dt)
+            # The displacement is measured from the last detection, so after
+            # missed frames it spans more than one frame interval.
+            self._update_velocity(tr, new_det, now - tr.last_seen_time)
             if self.line_enabled:
                 p0x, p0y = foot_point(tr.detection)
                 p1x, p1y = foot_point(new_det)

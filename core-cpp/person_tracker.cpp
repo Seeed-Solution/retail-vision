@@ -349,9 +349,6 @@ std::vector<TrackedPerson> PersonTracker::update(
     const std::vector<DetectionBox>& detections,
     float current_time_sec
 ) {
-    float dt = (last_update_time_ > 0) ? (current_time_sec - last_update_time_) : 0.0f;
-    last_update_time_ = current_time_sec;
-
     // Filter person detections (target == 0 in COCO)
     std::vector<DetectionBox> person_detections;
     for (const auto& det : detections) {
@@ -373,7 +370,9 @@ std::vector<TrackedPerson> PersonTracker::update(
 
         TrackedPerson& track = tracks_[track_id];
 
-        updateVelocity(track, person_detections[det_idx], dt);
+        // The displacement is measured from the last detection, so after missed
+        // frames it spans more than one frame interval.
+        updateVelocity(track, person_detections[det_idx], current_time_sec - track.last_seen_time);
 
         // Entry-line crossing: compare the track's previous foot point with the
         // new one. A sign change of the cross-product against the directed line

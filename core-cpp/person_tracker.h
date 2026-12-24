@@ -167,7 +167,6 @@ private:
     TrackerConfig config_;
     std::map<int, TrackedPerson> tracks_;
     int next_track_id_ = 0;
-    float last_update_time_ = 0.0f;
     int entry_count_ = 0;
     int exit_count_ = 0;
     TrackRemovedCallback on_track_removed_;

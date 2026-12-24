@@ -6,8 +6,9 @@ recorded from this Python port, so the fixture is usable to check the C++ and
 Python implementations against each other rather than only pinning the port.
 
 `fixtures/tracker_sequence.json` holds the detection-box sequence and the
-expected per-frame track ids and dwell states. Feeding the same sequence to a
-C++ harness must produce the same two columns.
+expected per-frame track ids and dwell states; `fixtures/tracker_gaps.json` adds
+speed checks for people who are missed on some frames. test_cpp_tracker builds
+tools/tracker_fixture_test.cpp and runs both files through the C++ tracker.
 
 Run: python3 -m pytest core-py/retail_core/tests -q
   or python3 core-py/retail_core/tests/test_tracker_fixture.py
@@ -16,7 +17,11 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
+import subprocess
 import sys
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
@@ -24,6 +29,7 @@ from retail_core import (ASSISTANCE, ENGAGED, STATE_NAMES, TRANSIENT,  # noqa: E
                          DetectionBox, PersonTracker, TrackerConfig, ZoneMetrics)
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "tracker_sequence.json"
+GAPS = pathlib.Path(__file__).parent / "fixtures" / "tracker_gaps.json"
 
 
 def run_sequence(frames, fps=15.0):
@@ -41,6 +47,7 @@ def run_sequence(frames, fps=15.0):
         observed.append({
             "track_ids": sorted(p.track_id for p in persons),
             "states": {p.track_id: STATE_NAMES[p.dwell_state] for p in persons},
+            "speeds": [p.speed_px_s for p in persons],
         })
     return tracker, metrics, observed
 
@@ -71,6 +78,38 @@ def test_fixture():
           f"entry={tracker.entry_count} exit={tracker.exit_count}, zone={snap}")
 
 
+def test_missed_detections():
+    failures = []
+    for case in json.loads(GAPS.read_text())["cases"]:
+        _, _, observed = run_sequence(case["frames"], case["fps"])
+        top = max(s for o in observed for s in o["speeds"])
+        if top > case["max_speed_px_s"]:
+            failures.append(f"{case['name']}: speed {top:.1f} > {case['max_speed_px_s']} px/s")
+        for check in case["expect"]:
+            got = observed[check["frame"]]
+            where = f"{case['name']} frame {check['frame']}"
+            if got["track_ids"] != check["track_ids"]:
+                failures.append(f"{where}: track ids {got['track_ids']}")
+                continue
+            for tid, state in check.get("states", {}).items():
+                if got["states"][int(tid)] != state:
+                    failures.append(f"{where}: state {got['states'][int(tid)]} != {state}")
+            if "speed_px_s" in check and abs(got["speeds"][0] - check["speed_px_s"]) > 0.5:
+                failures.append(f"{where}: speed {got['speeds'][0]:.1f} != {check['speed_px_s']}")
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.skipif(not shutil.which("c++"), reason="needs a C++ compiler")
+def test_cpp_tracker(tmp_path):
+    root = pathlib.Path(__file__).resolve().parents[3]
+    core, program = root / "core-cpp", tmp_path / "tracker_fixture_test"
+    subprocess.run(["c++", "-std=c++17", "-Wall", f"-I{core}", f"-I{core / 'vb/third_party'}",
+                    root / "tools/tracker_fixture_test.cpp", core / "person_tracker.cpp",
+                    "-o", program], check=True)
+    result = subprocess.run([program, FIXTURE, GAPS], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout
+
+
 def test_slots_are_batch_indices():
     """Two people in one frame must produce slots 0 and 1, not track ids."""
     from retail_core import build_vision_payload
@@ -86,5 +125,6 @@ def test_slots_are_batch_indices():
 
 if __name__ == "__main__":
     test_fixture()
+    test_missed_detections()
     test_slots_are_batch_indices()
     print("all fixture checks passed")
