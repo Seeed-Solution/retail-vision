@@ -33,6 +33,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
+# The host's /usr/lib/aarch64-linux-gnu is mounted over this image's, and Ubuntu's
+# current python3.10 needs a newer libexpat than boards that have not been updated
+# carry ("undefined symbol: XML_SetHashSalt16Bytes"). Keep the matching copy
+# outside the mounted directory; the entrypoint puts it first.
+RUN mkdir /opt/python-libs && cp -L /usr/lib/aarch64-linux-gnu/libexpat.so.1 /opt/python-libs/
 COPY --from=deps /pydeps /pydeps
 WORKDIR /opt/retail-vision
 COPY core-py/retail_core ./retail_core
@@ -50,5 +55,5 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/opt/retail-vision:/pydeps:/usr/lib/python3.10/dist-packages
-ENTRYPOINT ["python3", "-m", "retail_core.app"]
+ENTRYPOINT ["/bin/sh", "-c", "LD_LIBRARY_PATH=/opt/python-libs:$LD_LIBRARY_PATH exec python3 -m retail_core.app \"$@\"", "retail-vision"]
 CMD ["--config", "/config/config.json"]

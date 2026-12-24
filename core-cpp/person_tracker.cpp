@@ -29,8 +29,11 @@ void PersonTracker::setCountZone(const std::vector<geom::Point>& polygon) {
 }
 
 void PersonTracker::setEntryLine(const geom::Point& a, const geom::Point& b, bool ab_in) {
-    line_a_ = a;
-    line_b_ = b;
+    LineRule rule;
+    rule.band = config_.line_band;
+    rule.confirm_s = config_.line_confirm_s;
+    rule.min_track_frames = 1;
+    line_ = LineCounter(a, b, rule);
     line_ab_in_ = ab_in;
     line_enabled_ = true;
     MA_LOGI(TAG, "Entry line enabled (%s)", ab_in ? "ab_in" : "ab_out");
@@ -206,13 +209,15 @@ std::vector<std::pair<int, int>> PersonTracker::matchDetections(
 
 void PersonTracker::updateVelocity(TrackedPerson& track,
                                     const DetectionBox& new_det,
-                                    float dt) {
-    if (dt <= 0.001f) return;
+                                    float current_time) {
+    const float dt = current_time - track.vel_ref_time;
+    if (dt < std::max(config_.vel_sample_s, 0.001f)) return;
 
-    float dx = (new_det.x - track.detection.x) * config_.frame_width;
-    float dy = (new_det.y - track.detection.y) * config_.frame_height;
-    float ivx = dx / dt;
-    float ivy = dy / dt;
+    float ivx = (new_det.x - track.vel_ref_x) * config_.frame_width / dt;
+    float ivy = (new_det.y - track.vel_ref_y) * config_.frame_height / dt;
+    track.vel_ref_time = current_time;
+    track.vel_ref_x = new_det.x;
+    track.vel_ref_y = new_det.y;
     float instant_speed = std::hypot(ivx, ivy);
 
     float prev_speed = track.speed_px_s;
@@ -228,6 +233,9 @@ void PersonTracker::updateVelocity(TrackedPerson& track,
         track.speed_px_s = 0.0f;
     } else {
         float alpha = (sudden_stop || sudden_start) ? config_.vel_alpha_sudden : config_.vel_alpha;
+        if (config_.vel_sample_s > 0.0f) {  // a longer gap replaces more of the old estimate
+            alpha = 1.0f - std::pow(1.0f - alpha, dt / config_.vel_sample_s);
+        }
         track.velocity_x = (1.0f - alpha) * track.velocity_x + alpha * ivx;
         track.velocity_y = (1.0f - alpha) * track.velocity_y + alpha * ivy;
         track.speed_px_s = std::hypot(track.velocity_x, track.velocity_y);
@@ -310,6 +318,7 @@ void PersonTracker::removeTrack(int track_id, float current_time) {
     if (it == tracks_.end()) return;
 
     const auto& track = it->second;
+    if (line_enabled_) line_.remove(track_id, current_time);
 
     // UA: exit counted at removal. Use velocity-aware edge classification.
     // Skipped when an entry line is configured — crossings drive the counts.
@@ -349,8 +358,13 @@ std::vector<TrackedPerson> PersonTracker::update(
     const std::vector<DetectionBox>& detections,
     float current_time_sec
 ) {
-    float dt = (last_update_time_ > 0) ? (current_time_sec - last_update_time_) : 0.0f;
-    last_update_time_ = current_time_sec;
+    std::vector<int> tracks_to_remove;
+    for (const auto& pair : tracks_) {
+        if (current_time_sec - pair.second.last_seen_time > config_.max_lost_s) {
+            tracks_to_remove.push_back(pair.first);
+        }
+    }
+    for (int track_id : tracks_to_remove) removeTrack(track_id, current_time_sec);
 
     // Filter person detections (target == 0 in COCO)
     std::vector<DetectionBox> person_detections;
@@ -373,31 +387,7 @@ std::vector<TrackedPerson> PersonTracker::update(
 
         TrackedPerson& track = tracks_[track_id];
 
-        updateVelocity(track, person_detections[det_idx], dt);
-
-        // Entry-line crossing: compare the track's previous foot point with the
-        // new one. A sign change of the cross-product against the directed line
-        // a->b is a genuine crossing; direction decides entry vs exit. Only
-        // active when an entry line is configured (otherwise the default
-        // appearance/disappearance counting below stays in effect).
-        if (line_enabled_) {
-            float p0x, p0y, p1x, p1y;
-            foot_point(track.detection, p0x, p0y);
-            foot_point(person_detections[det_idx], p1x, p1y);
-            int dir = geom::segment_crossing(line_a_[0], line_a_[1], line_b_[0], line_b_[1],
-                                             p0x, p0y, p1x, p1y);
-            if (dir != 0) {
-                bool is_in = (dir > 0) == line_ab_in_;
-                if (is_in) {
-                    entry_count_++;
-                } else {
-                    exit_count_++;
-                }
-                MA_LOGI(TAG, "Track %d crossed entry line: %s (entry=%d exit=%d)",
-                        track_id, is_in ? "in" : "out", entry_count_, exit_count_);
-            }
-        }
-
+        updateVelocity(track, person_detections[det_idx], current_time_sec);
         track.detection = person_detections[det_idx];
         track.last_seen_time = current_time_sec;
         track.frames_tracked++;
@@ -408,7 +398,7 @@ std::vector<TrackedPerson> PersonTracker::update(
     }
 
     // Handle unmatched tracks
-    std::vector<int> tracks_to_remove;
+    tracks_to_remove.clear();
     for (auto& pair : tracks_) {
         int track_id = pair.first;
         if (std::find(matched_track_ids.begin(), matched_track_ids.end(), track_id)
@@ -440,6 +430,9 @@ std::vector<TrackedPerson> PersonTracker::update(
             new_track.detection = person_detections[i];
             new_track.first_seen_time = current_time_sec;
             new_track.last_seen_time = current_time_sec;
+            new_track.vel_ref_time = current_time_sec;
+            new_track.vel_ref_x = person_detections[i].x;
+            new_track.vel_ref_y = person_detections[i].y;
             new_track.frames_tracked = 1;
             new_track.lost_frames = 0;
             new_track.dwell_state = DwellState::TRANSIENT;
@@ -455,6 +448,8 @@ std::vector<TrackedPerson> PersonTracker::update(
         }
     }
 
+    if (line_enabled_) countCrossings(current_time_sec);
+
     // Build result (only visible tracks)
     std::vector<TrackedPerson> result;
     for (const auto& pair : tracks_) {
@@ -464,6 +459,26 @@ std::vector<TrackedPerson> PersonTracker::update(
     }
 
     return result;
+}
+
+void PersonTracker::countCrossings(float current_time) {
+    for (const auto& pair : tracks_) {
+        const TrackedPerson& track = pair.second;
+        float x, y;
+        foot_point(track.detection, x, y);
+        if (track.lost_frames > 0) {
+            const float lost_s = current_time - track.last_seen_time;
+            if (lost_s > config_.line_coast_s) continue;
+            x += track.velocity_x / config_.frame_width * lost_s;
+            y += track.velocity_y / config_.frame_height * lost_s;
+        }
+        const int dir = line_.update(pair.first, x, y, current_time);
+        if (dir == 0) continue;
+        const bool is_in = (dir > 0) == line_ab_in_;
+        ++(is_in ? entry_count_ : exit_count_);
+        MA_LOGI(TAG, "Track %d crossed entry line: %s (entry=%d exit=%d)",
+                pair.first, is_in ? "in" : "out", entry_count_, exit_count_);
+    }
 }
 
 StateCount PersonTracker::getStateCounts() const {

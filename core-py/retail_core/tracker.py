@@ -15,7 +15,8 @@ import math
 
 from .dwell import (ASSISTANCE, DWELLING, ENGAGED, TRANSIENT, DwellThresholds,
                     update_dwell_state)
-from .geometry import point_in_polygon, segment_crossing
+from .geometry import point_in_polygon
+from .line_counter import LineCounter
 
 
 class DetectionBox:
@@ -39,7 +40,11 @@ class TrackerConfig(DwellThresholds):
         self.dist_threshold = 0.15
         self.max_lost_frames_center = 90     # ~3 s at 30 fps
         self.max_lost_frames_edge = 15       # ~0.5 s
-        self.vel_alpha = 0.08
+        self.max_lost_s = 15.0               # frames stop counting while the stream is down
+        # Velocity is sampled over vel_sample_s: between two frames the box jitter
+        # is as large as the step. vel_alpha is the weight of one such sample.
+        self.vel_sample_s = 0.2
+        self.vel_alpha = 0.5
         self.vel_alpha_sudden = 0.6
         self.velocity_zero_threshold = 3.0
         self.frame_width = 640
@@ -47,6 +52,11 @@ class TrackerConfig(DwellThresholds):
         self.edge_margin = 0.15
         self.min_frames_for_count = 10
         self.avg_person_height_m = 1.7
+        # Entry line: see LineCounter. A lost track moves on at its last velocity
+        # for up to line_coast_s, so a person hidden while crossing still counts.
+        self.line_band = 0.01
+        self.line_confirm_s = 0.2
+        self.line_coast_s = 3.0
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise ValueError(f"unknown tracker option: {k}")
@@ -58,7 +68,7 @@ class TrackedPerson:
                  "speed_m_s", "dwell_state", "dwell_duration_sec", "first_seen_time",
                  "last_seen_time", "dwell_start_time", "engagement_start_time",
                  "frames_tracked", "stationary_frames", "lost_frames", "speed_sum",
-                 "speed_samples", "last_near_edge")
+                 "speed_samples", "last_near_edge", "vel_ref")
 
     def __init__(self, track_id, detection, now):
         self.track_id = track_id
@@ -76,6 +86,7 @@ class TrackedPerson:
         self.speed_sum = 0.0
         self.speed_samples = 0
         self.last_near_edge = False
+        self.vel_ref = (now, detection.x, detection.y)
 
 
 class TrackRecord:
@@ -104,14 +115,11 @@ class PersonTracker:
         self.config = config or TrackerConfig()
         self.tracks = {}
         self._next_id = 0
-        self._last_update = 0.0
         self.entry_count = 0
         self.exit_count = 0
         self.on_track_removed = on_track_removed
         self.count_zone = []
-        self.line_enabled = False
-        self.line_a = (0.0, 0.0)
-        self.line_b = (0.0, 0.0)
+        self.line = None
         self.line_ab_in = True
 
     # Both spatial features are off unless the operator draws them: with no
@@ -121,8 +129,9 @@ class PersonTracker:
         self.count_zone = list(polygon) if polygon and len(polygon) >= 3 else []
 
     def set_entry_line(self, a, b, ab_in=True):
-        self.line_a, self.line_b, self.line_ab_in = tuple(a), tuple(b), bool(ab_in)
-        self.line_enabled = True
+        self.line = LineCounter(a, b, band=self.config.line_band,
+                                confirm_s=self.config.line_confirm_s, min_track_frames=1)
+        self.line_ab_in = bool(ab_in)
 
     # -- geometry ---------------------------------------------------------
     def _near_edge(self, det):
@@ -198,12 +207,15 @@ class PersonTracker:
                 used[best_idx] = True
         return matches
 
-    def _update_velocity(self, tr, new_det, dt):
-        if dt <= 0.001:
-            return
+    def _update_velocity(self, tr, new_det, now):
         c = self.config
-        ivx = (new_det.x - tr.detection.x) * c.frame_width / dt
-        ivy = (new_det.y - tr.detection.y) * c.frame_height / dt
+        t0, x0, y0 = tr.vel_ref
+        dt = now - t0
+        if dt < max(c.vel_sample_s, 0.001):
+            return
+        tr.vel_ref = (now, new_det.x, new_det.y)
+        ivx = (new_det.x - x0) * c.frame_width / dt
+        ivy = (new_det.y - y0) * c.frame_height / dt
         instant = math.hypot(ivx, ivy)
         prev = tr.speed_px_s
         sudden_stop = prev > 10.0 and (prev - instant) / prev > 0.5
@@ -212,6 +224,8 @@ class PersonTracker:
             tr.velocity_x = tr.velocity_y = tr.speed_px_s = 0.0
         else:
             a = c.vel_alpha_sudden if (sudden_stop or sudden_start) else c.vel_alpha
+            if c.vel_sample_s > 0:      # a longer gap replaces more of the old estimate
+                a = 1 - (1 - a) ** (dt / c.vel_sample_s)
             tr.velocity_x = (1 - a) * tr.velocity_x + a * ivx
             tr.velocity_y = (1 - a) * tr.velocity_y + a * ivy
             tr.speed_px_s = math.hypot(tr.velocity_x, tr.velocity_y)
@@ -225,10 +239,12 @@ class PersonTracker:
         tr = self.tracks.pop(tid, None)
         if tr is None:
             return
+        if self.line:
+            self.line.remove(tid, now)
         # Exit is counted at removal. A loss in the centre of the frame is an
         # occlusion, not a departure, so it does not count. Skipped entirely
         # when an entry line drives the counts.
-        if not self.line_enabled and tr.frames_tracked >= self.config.min_frames_for_count:
+        if not self.line and tr.frames_tracked >= self.config.min_frames_for_count:
             if self._near_edge(tr.detection):
                 self.exit_count += 1
         if self.on_track_removed:
@@ -241,8 +257,9 @@ class PersonTracker:
                 exited_at_edge=self._near_edge(tr.detection)))
 
     def update(self, detections, now):
-        dt = (now - self._last_update) if self._last_update > 0 else 0.0
-        self._last_update = now
+        for tid in [t for t, tr in self.tracks.items()
+                    if now - tr.last_seen_time > self.config.max_lost_s]:
+            self._remove(tid, now)
         matches = self._match(detections)
         matched_ids = set()
         det_matched = [False] * len(detections)
@@ -251,18 +268,7 @@ class PersonTracker:
             matched_ids.add(tid)
             tr = self.tracks[tid]
             new_det = detections[di]
-            self._update_velocity(tr, new_det, dt)
-            if self.line_enabled:
-                p0x, p0y = foot_point(tr.detection)
-                p1x, p1y = foot_point(new_det)
-                d = segment_crossing(self.line_a[0], self.line_a[1],
-                                     self.line_b[0], self.line_b[1],
-                                     p0x, p0y, p1x, p1y)
-                if d != 0:
-                    if (d > 0) == self.line_ab_in:
-                        self.entry_count += 1
-                    else:
-                        self.exit_count += 1
+            self._update_velocity(tr, new_det, now)
             tr.detection = new_det
             tr.last_seen_time = now
             tr.frames_tracked += 1
@@ -289,10 +295,29 @@ class PersonTracker:
             self._next_id += 1
             tr.last_near_edge = self._near_edge(det)
             self.tracks[tr.track_id] = tr
-            if not self.line_enabled:
+            if not self.line:
                 self.entry_count += 1
 
+        if self.line:
+            self._count_crossings(now)
         return [t for t in self.tracks.values() if t.lost_frames == 0]
+
+    def _count_crossings(self, now):
+        c = self.config
+        for tr in self.tracks.values():
+            x, y = foot_point(tr.detection)
+            lost_s = now - tr.last_seen_time
+            if tr.lost_frames > 0:
+                if lost_s > c.line_coast_s:
+                    continue
+                x += tr.velocity_x / c.frame_width * lost_s
+                y += tr.velocity_y / c.frame_height * lost_s
+            direction = self.line.update(tr.track_id, x, y, now)
+            if direction:
+                if (direction > 0) == self.line_ab_in:
+                    self.entry_count += 1
+                else:
+                    self.exit_count += 1
 
     def state_counts(self):
         counts = StateCount()
