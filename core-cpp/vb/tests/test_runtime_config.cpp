@@ -35,6 +35,28 @@ int main() {
                 "native.jpeg_quality: 90 is not supported by this vb-runtime "
                 "(only 85)");
 
+    // Values the validator accepts must reach the runtime.
+    auto parse = [](const char* text) {
+        std::string e;
+        auto c = RuntimeConfig::from_json(json_parse(text), e, false);
+        CHECK_STREQ(e, "");
+        return c;
+    };
+    CHECK_NEAR(parse(R"({"backend": {"name": "synthetic"}})").score_threshold, 0.35, 1e-6);
+    CHECK_NEAR(parse(R"({"backend": {"name": "synthetic", "score_threshold": null}})")
+                   .score_threshold, 0.35, 1e-6);
+    CHECK_NEAR(parse(R"({"backend": {"name": "synthetic", "score_threshold": 0.3}})")
+                   .score_threshold, 0.30, 1e-6);
+    for (const char* bad : {"1.5", "-0.1", "\"0.3\"", "true"})
+        CHECK_STREQ(load_err((std::string(R"({"backend": {"name": "synthetic", "score_threshold": )") +
+                              bad + "}}").c_str()),
+                    "backend.score_threshold: must be a number in [0, 1]");
+    CHECK(parse(R"({"backend": {"name": "synthetic"}})").tracker.class_aware);
+    CHECK(!parse(R"({"backend": {"name": "synthetic"}, "tracker": {"class_aware": false}})")
+               .tracker.class_aware);
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic"}, "tracker": {"class_aware": 0}})"),
+                "tracker.class_aware: must be a boolean");
+
     // decoder.class_groups also reaches the tracker
     std::string err;
     const auto cfg = RuntimeConfig::from_json(

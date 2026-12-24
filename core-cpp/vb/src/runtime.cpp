@@ -280,6 +280,15 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
         if (!check_supported_values(j, err)) return c;
         c.backend_name = backend.at("name").get<std::string>();
         c.backend_json = json_dump(backend);
+        auto score = backend.find("score_threshold");
+        if (score != backend.end() && !score->is_null()) {
+            const double v = score->is_number() ? score->get<double>() : -1.0;
+            if (!(v >= 0.0 && v <= 1.0)) {
+                err = "backend.score_threshold: must be a number in [0, 1]";
+                return c;
+            }
+            c.score_threshold = static_cast<float>(v);
+        }
         auto stage2 = j.find("stage2");
         if (stage2 != j.end() && !stage2->is_null()) {
             if (!stage2->is_object()) { err = "stage2 must be an object"; return c; }
@@ -345,7 +354,14 @@ RuntimeConfig RuntimeConfig::from_json(const Json& j, std::string& err,
             c.tracker.max_misses = ri("max_misses", 15);
             c.tracker.max_lost_s = static_cast<float>(rd("max_lost_s", 0.0));
             c.tracker.min_hits = ri("min_hits", 1);
-            c.tracker.class_aware = ri("class_aware", 1) != 0;
+            auto ca = tr->find("class_aware");
+            if (ca != tr->end() && !ca->is_null()) {
+                if (!ca->is_boolean()) {
+                    err = "tracker.class_aware: must be a boolean";
+                    return c;
+                }
+                c.tracker.class_aware = ca->get<bool>();
+            }
             std::string anchor = json_get_str(*tr, "anchor", "center");
             c.tracker.anchor = (anchor == "bottom_center") ? TrackerConfig::BottomCenter
                                                            : TrackerConfig::Center;
@@ -765,6 +781,7 @@ void Runtime::op_add(const Json& line) {
     spec.id = json_get_str(*sj, "id");
     spec.name = json_get_str(*sj, "name");
     spec.transport = json_get_str(*sj, "transport", "tcp");
+    spec.score_threshold = cfg_.score_threshold;
     auto sth = sj->find("score_threshold");
     if (sth != sj->end() && !sth->is_null()) {
         if (!sth->is_number()) {

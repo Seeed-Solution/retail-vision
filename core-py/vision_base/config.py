@@ -608,6 +608,7 @@ def runtime_config(cfg: BaseConfig, shard_index: int) -> dict:
         "analyzers": {"plugins": list(cfg.analyzers.get("plugins", []))},
         "snapshot_ring": cfg.native.get("snapshot_ring", 2),
         "open_timeout_s": cfg.runtime["open_timeout_s"],
+        "reconnect_delay_s": cfg.runtime["reconnect_delay_s"],
     }
     if cfg.dev.get("raw_tensors"):
         # §6.12: the native child reads dev limits (max_fps / max_streams)
