@@ -44,7 +44,7 @@ class GStreamerMPPNative(_GstBase):
     def __init__(self, url, transport="tcp", read_timeout_ms=1000):
         super().__init__(url, transport=transport, appsink_queue=1,
                          appsink_timeout_ms=read_timeout_ms)
-        self.encoded = False    # compressed data reached the decoder
+        self.encoded = False    # the stream format or data reached the decoder
         self.delivered = False  # a decoded frame came out
         self.unsupported = None
 
@@ -65,11 +65,17 @@ class GStreamerMPPNative(_GstBase):
         if not (decoder.link(capsfilter) and capsfilter.link(sink)):
             raise RuntimeError("failed to link the MPP pipeline")
 
-        def on_encoded(_pad, _info):
+        # Caps count as data: a decoder that fails to initialise rejects them, so
+        # it never sees a buffer.
+        def on_encoded(_pad, info):
+            event = info.get_event()
+            if event is not None and event.type != Gst.EventType.CAPS:
+                return Gst.PadProbeReturn.OK
             self.encoded = True
             return Gst.PadProbeReturn.REMOVE
 
-        decoder.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, on_encoded)
+        decoder.get_static_pad("sink").add_probe(
+            Gst.PadProbeType.BUFFER | Gst.PadProbeType.EVENT_DOWNSTREAM, on_encoded)
 
         def on_pad_added(_source, pad):
             caps = pad.get_current_caps() or pad.query_caps(None)
