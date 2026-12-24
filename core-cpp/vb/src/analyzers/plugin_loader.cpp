@@ -19,6 +19,7 @@
 #include "slot_coverage.h"
 #include "speed.h"
 #include "temporal_debounce.h"
+#include "text_vote.h"
 #include "zone.h"
 
 namespace vb {
@@ -226,6 +227,7 @@ std::unique_ptr<Analyzer> create_analyzer(const std::string& name, std::string& 
     if (name == "pose_angle") return make_pose_angle_analyzer();
     if (name == "slot_coverage") return make_slot_coverage_analyzer();
     if (name == "temporal_debounce") return make_temporal_debounce_analyzer();
+    if (name == "text_vote") return make_text_vote_analyzer();
     err = "unknown analyzer: " + name;
     return nullptr;
 }

@@ -283,10 +283,11 @@ The native `vb-runtime` is not part of the package. Its major.minor version must
 match `vision_base` (checked at startup); build it from `core-cpp/vb` or use a
 base image.
 
-0.1.0 does not support a top-level `stage2` block or the decoder key
-`grid_center_activation`; `vision_base.config.load` rejects both. Configs that use
-them (for example edge-parking-vision's plate presets) need their vendored
-`vision_base` copy until a later release adds them.
+The tagged 0.1.0 release does not support a top-level `stage2` block, the
+`stage2` / `text_vote` analyzers or the decoder key `grid_center_activation`;
+`vision_base.config.load` rejects them. They are on `main` and need a `vb-runtime`
+built from the same revision; see "Two-stage text recognition" in
+[docs/extending.md](docs/extending.md).
 
 ### Installing `retail-vision` with pip
 

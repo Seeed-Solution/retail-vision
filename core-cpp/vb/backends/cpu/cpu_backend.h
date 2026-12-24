@@ -8,7 +8,15 @@
 
 #include "vb/backend.h"
 
+// Forward-declare ORT C structs so test targets that include this header for
+// inline helpers (e.g. test_sources) do not need ORT headers on their path.
+struct OrtApi;
+struct OrtEnv;
+
 namespace vb {
+
+const OrtApi* cpu_ort_api();
+OrtEnv* cpu_ort_env(std::string& err);
 
 // Resource bounds, all checked before anything is allocated. §7 keeps models
 // external, so a model path is untrusted input like any other config value.
@@ -43,5 +51,6 @@ inline bool cpu_vbt1_dtype(int32_t ort_element_type, uint8_t& vbt1_dtype,
 //   model_sha256 (opt)     expected SHA-256 of the model file; the file is
 //                          read once, verified, and loaded from those bytes
 std::unique_ptr<Backend> make_cpu_backend(const std::string& backend_json, std::string& err);
+std::unique_ptr<Stage2Context> make_cpu_stage2(const Stage2Spec& spec, std::string& err);
 
 }  // namespace vb

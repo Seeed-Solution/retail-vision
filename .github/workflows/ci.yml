@@ -117,7 +117,7 @@ jobs:
             libturbojpeg0-dev libssl-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-libav
+            gstreamer1.0-libav ffmpeg
 
       - name: ONNX Runtime 1.20.1 (x64, sha256 pinned)
         run: |
@@ -146,6 +146,7 @@ jobs:
       - name: Python tests
         env:
           VB_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
+          VB_STAGE2_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
         run: |
           uv sync
           uv run pytest -q

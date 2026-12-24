@@ -23,8 +23,10 @@ int main() {
                              "native": {"jpeg_quality": 85}})"), "");
 
     CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "align": "top_left"}})"),
-                "backend.align: 'top_left' is not supported by this vb-runtime "
-                "(only 'center')");
+                "backend.align: 'top_left' is not supported by backend 'synthetic'");
+    for (const char* name : {"cpu", "rknn"})
+        CHECK_STREQ(load_err((std::string(R"({"backend": {"align": "top_left", "name": ")") +
+                              name + "\"}}").c_str()), "");
     CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "nms_threshold": 0.5}})"),
                 "backend.nms_threshold: 0.5 is not supported by this vb-runtime "
                 "(only 0.45)");
