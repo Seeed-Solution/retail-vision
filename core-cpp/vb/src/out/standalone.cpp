@@ -7,12 +7,14 @@
 #include "out/standalone.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <unistd.h>
@@ -242,6 +244,18 @@ int run_standalone(const StandaloneOpts& opts) {
     Writer writer;
     Runtime rt(std::move(backend), rcfg, writer);
     rt.on_frame_rec = nullptr;
+    // Standalone has no control socket, so it watches add replies here. Adds
+    // complete on the runtime's add worker; the callback is installed once,
+    // before start(), because runtime threads read it without a lock.
+    std::mutex reply_mu;
+    std::condition_variable reply_cv;
+    std::map<std::string, bool> add_replies;
+    rt.on_reply_record = [&](const Json& j) {
+        if (j.value("op", std::string()) != "reply") return;
+        std::lock_guard<std::mutex> lk(reply_mu);
+        add_replies[j.value("req", std::string())] = j.value("ok", false);
+        reply_cv.notify_all();
+    };
     if (!rt.start(err)) {
         std::fprintf(stderr, "start: %s\n", err.c_str());
         return 1;
@@ -268,23 +282,15 @@ int run_standalone(const StandaloneOpts& opts) {
         add["stream"] = st;
         add["analyzers"] = analyzers;
         app.stream_ids[static_cast<uint32_t>(i)] = st["id"].get<std::string>();
-        std::string add_err;
-        // Capture the reply to detect failure (standalone has no control
-        // socket; replay through handle_line and watch the ack).
-        struct AddWatch {
-            std::string req;
-            bool ok = false;
-            bool seen = false;
-        } watch{add["req"].get<std::string>(), false, false};
-        rt.on_reply_record = [&watch](const Json& j) {
-            if (j.value("req", std::string()) == watch.req) {
-                watch.seen = true;
-                watch.ok = j.value("ok", false);
-            }
-        };
+        const std::string req = add["req"].get<std::string>();
         rt.handle_line(add);
-        rt.on_reply_record = nullptr;
-        if (!watch.seen || !watch.ok) {
+        bool ok = false;
+        {
+            std::unique_lock<std::mutex> lk(reply_mu);
+            reply_cv.wait(lk, [&] { return add_replies.count(req) != 0; });
+            ok = add_replies[req];
+        }
+        if (!ok) {
             std::fprintf(stderr, "standalone: add stream %s failed\n",
                          st["id"].get<std::string>().c_str());
             app.stream_ids.erase(static_cast<uint32_t>(i));

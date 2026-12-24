@@ -15,7 +15,9 @@ from vision_base.types import Detection, LetterboxGeom
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[3] / "contracts" / "fixtures" / "vb" / "letterbox_cases.json"
 
-CASES = json.loads(FIXTURE.read_text())["cases"]
+# Crop cases exercise the native crop path only; vision_base.letterbox.fit()
+# has no crop argument.
+CASES = [c for c in json.loads(FIXTURE.read_text())["cases"] if "crop" not in c]
 
 
 def test_fixture_expectations():

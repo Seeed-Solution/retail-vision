@@ -71,6 +71,33 @@ turns a swapped or truncated file into a clear error. A new accelerator is a
 new `core-cpp/vb/backends/<platform>/` adapter implementing the inference and
 frame-source contracts; everything above layer 5 is untouched.
 
+### Two-stage text recognition
+
+`stage2` crops each tracked detection and runs a second, text-recognition model;
+`text_vote` then votes over the reads of one track and emits a single event.
+Both are per-stream analyzers, and `text_vote` requires `stage2`:
+
+```json
+"analyzers": [
+  {"name": "stage2", "config": {
+    "model_path": "/models/rec.onnx", "input_hw": [64, 128],
+    "charset": ["0", "1", "2", "_"], "decoder": "slot_argmax",
+    "ctc_layout": "tc", "pad_char": "_", "prob_output": true,
+    "backend": "cpu"}},
+  {"name": "text_vote", "config": {"source": "stage2", "window": 7, "min_agree": 3}}
+]
+```
+
+- `decoder: "ctc"` (default) collapses repeats and needs an empty string as
+  `charset[0]`. `decoder: "slot_argmax"` reads one character per output slot, so
+  repeated characters survive; `pad_char` marks empty slots.
+- `prob_output: true` means the model already applies softmax.
+- `backend: ""` runs on the detection backend, `"cpu"` on ONNX Runtime. The cpu
+  and rknn backends implement `stage2`; the others reject it when the stream is
+  added.
+- A top-level `stage2` block with the same keys enables
+  `RuntimeClient.infer_image()` for single JPEGs.
+
 ## When to move down a layer
 
 Move layer-3 hook logic to a layer-4 plugin when, with the target stream

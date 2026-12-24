@@ -156,7 +156,7 @@ def test_standalone_records_never_interleave():
 
 @pytest.mark.parametrize("section,key,value,expected", [
     ("backend", "align", "top_left",
-     "backend.align: 'top_left' is not supported by this vb-runtime (only 'center')"),
+     "backend.align: 'top_left' is not supported by backend 'synthetic'"),
     ("backend", "nms_threshold", 0.5,
      "backend.nms_threshold: 0.5 is not supported by this vb-runtime (only 0.45)"),
     ("native", "jpeg_quality", 90,

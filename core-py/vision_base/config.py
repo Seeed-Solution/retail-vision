@@ -16,11 +16,17 @@ SCHEMA_ID = "vb.config/1"
 STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DECODER_TYPES = {"yolox", "yolov8", "yolov8_dfl", "yolo_pose", "classify", "raw"}
 DECODER_KEYS = {"type", "num_classes", "reg_max", "strides", "keypoints",
-                "top_k", "softmax"}
+                "top_k", "softmax", "grid_center_activation"}
+STAGE2_KEYS = {
+    "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
+    "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
+    "expand", "min_gap_s", "min_score", "max_per_track",
+    "max_crops_per_frame", "classes", "roi",
+}
 TOP_LEVEL_KEYS = {
     "schema", "device_id", "backend", "runtime", "native", "state_dir",
     "tracker", "analyzers", "mqtt", "health", "streams_file", "streams", "app",
-    "dev",
+    "dev", "stage2",
 }
 
 DEFAULTS: dict = {
@@ -71,6 +77,7 @@ class BaseConfig:
     app: dict
     dev: dict = field(default_factory=dict)
     source_path: str = ""
+    stage2: dict | None = None
 
 
 def _err(path: str, msg: str) -> None:
@@ -152,10 +159,11 @@ def merge_plugins(config_plugins, app_plugins, *,
 # every add, which the supervisor retries forever.
 BUILTIN_ANALYZERS = frozenset({
     "line_cross", "zone", "dwell", "speed", "direction", "count_threshold",
-    "pose_angle", "slot_coverage", "temporal_debounce",
+    "pose_angle", "slot_coverage", "temporal_debounce", "stage2", "text_vote",
 })
-# Named in BASE-1 §6.2 but not implemented by this vb-runtime.
-UNIMPLEMENTED_ANALYZERS = frozenset({"stage2", "text_vote"})
+# Backends that also implement top-left letterboxing; others only do center.
+# Mirrors align_supported() in core-cpp/vb/src/runtime.cpp.
+TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn"})
 
 
 def _check_options(options: dict, path: str) -> None:
@@ -191,9 +199,6 @@ def _check_options(options: dict, path: str) -> None:
             name = a.get("name")
             if not isinstance(name, str) or not name:
                 _err(f"{p}.name", "required")
-            if name in UNIMPLEMENTED_ANALYZERS:
-                _err(f"{p}.name", f"analyzer {name!r} is not implemented by "
-                     "this vb-runtime")
             if not (name in BUILTIN_ANALYZERS or name.startswith("plugin:")):
                 _err(f"{p}.name", f"unknown analyzer {name!r}")
             if "config" not in a:
@@ -301,6 +306,88 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
         _err("schema", f"must be {SCHEMA_ID!r}")
     _require(data, "device_id", "device_id")
     _check_str(data.get("device_id"), "device_id")
+    stage2 = data.get("stage2")
+    if stage2 is not None:
+        if not isinstance(stage2, dict):
+            _err("stage2", "must be an object or null")
+        for key in stage2:
+            if key not in STAGE2_KEYS:
+                _err(f"stage2.{key}", "unknown stage2 key")
+        _require(stage2, "model_path", "stage2.model_path")
+        _check_str(stage2["model_path"], "stage2.model_path")
+        hw = stage2.get("input_hw")
+        if not isinstance(hw, list) or len(hw) != 2:
+            _err("stage2.input_hw", "must be [h,w]")
+        for n in hw:
+            _check_int(n, "stage2.input_hw", minimum=1)
+            if n > 4096:
+                _err("stage2.input_hw", "must be <= 4096")
+        decoder = stage2.get("decoder", "ctc")
+        if not isinstance(decoder, str) or decoder not in {"ctc", "slot_argmax"}:
+            _err("stage2.decoder", "must be one of ['ctc', 'slot_argmax']")
+        charset = stage2.get("charset")
+        if (not isinstance(charset, list) or len(charset) < 2
+                or any(not isinstance(c, str) for c in charset)):
+            _err("stage2.charset", "requires at least 2 strings")
+        if decoder == "ctc" and charset[0] != "":
+            _err("stage2.charset", "requires strings with empty blank at index 0")
+        if "pad_char" in stage2:
+            if not isinstance(stage2["pad_char"], str):
+                _err("stage2.pad_char", "must be a string")
+            if decoder == "slot_argmax" and stage2["pad_char"] and stage2["pad_char"] not in charset:
+                _err("stage2.pad_char", "must exist in stage2.charset")
+        if "prob_output" in stage2 and not isinstance(stage2["prob_output"], bool):
+            _err("stage2.prob_output", "must be boolean")
+        for key, values in (("color", {"rgb", "bgr"}), ("ctc_layout", {"ct", "tc"}), ("backend", {"", "cpu"})):
+            if key in stage2 and (not isinstance(stage2[key], str) or stage2[key] not in values):
+                _err(f"stage2.{key}", f"must be one of {sorted(values)}")
+        if "fallback_cpu" in stage2 and not isinstance(stage2["fallback_cpu"], bool):
+            _err("stage2.fallback_cpu", "must be boolean")
+        def finite_number(n, key, lo=None):
+            _check_num(n, key, lo=lo)
+            try:
+                finite = math.isfinite(float(n))
+            except OverflowError:
+                finite = False
+            if not finite:
+                _err(key, "must be finite")
+        for key, lo, hi in (("scale", 0, None), ("expand", 0, .5),
+                            ("min_gap_s", 0, None), ("min_score", 0, 1)):
+            if key in stage2:
+                finite_number(stage2[key], f"stage2.{key}", lo=lo)
+                if key == "scale" and stage2[key] == 0:
+                    _err("stage2.scale", "must be positive")
+                if hi is not None and stage2[key] > hi:
+                    _err(f"stage2.{key}", f"must be <= {hi}")
+        for key, hi in (("max_per_track", 64), ("max_crops_per_frame", 16)):
+            if key in stage2:
+                _check_int(stage2[key], f"stage2.{key}", minimum=1)
+                if stage2[key] > hi:
+                    _err(f"stage2.{key}", f"must be <= {hi}")
+        if "mean" in stage2:
+            mean = stage2["mean"]
+            if not isinstance(mean, list) or len(mean) != 3:
+                _err("stage2.mean", "must have 3 numbers")
+            for n in mean:
+                finite_number(n, "stage2.mean")
+        if "classes" in stage2:
+            if not isinstance(stage2["classes"], list):
+                _err("stage2.classes", "must be an array")
+            for n in stage2["classes"]:
+                _check_int(n, "stage2.classes", minimum=0)
+                if n > 2147483647:
+                    _err("stage2.classes", "must fit int32")
+        if stage2.get("roi") is not None:
+            roi = stage2["roi"]
+            if not isinstance(roi, list) or not 3 <= len(roi) <= 16:
+                _err("stage2.roi", "requires 3..16 points")
+            for p in roi:
+                if not isinstance(p, list) or len(p) != 2:
+                    _err("stage2.roi", "point must contain x,y")
+                for n in p:
+                    finite_number(n, "stage2.roi", lo=0)
+                    if n > 1:
+                        _err("stage2.roi", "coordinates must be <= 1")
 
     # backend
     _require(data, "backend", "backend")
@@ -318,12 +405,13 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
     if backend.get("align", "center") not in ("center", "top_left"):
         _err("backend.align", "must be 'center' or 'top_left'")
     # The keys below stay in the vb.config/1 surface, but this vb-runtime
-    # implements only one value: every backend letterboxes with Align::Center
-    # and the inference pool runs NMS at a fixed 0.45. Reject anything else
-    # instead of silently running with a different setting.
-    if backend.get("align", "center") != "center":
-        _err("backend.align", f"{backend['align']!r} is not supported by this "
-             "vb-runtime (only 'center')")
+    # implements a subset: letterbox alignment depends on the backend and the
+    # inference pool runs NMS at a fixed 0.45. Reject anything else instead of
+    # silently running with a different setting.
+    if (backend.get("align", "center") != "center"
+            and backend["name"] not in TOP_LEFT_BACKENDS):
+        _err("backend.align", f"{backend['align']!r} is not supported by "
+             f"backend {backend['name']!r}")
     _check_threshold(backend.get("score_threshold", 0.35), "backend.score_threshold")
     _check_threshold(backend.get("nms_threshold", 0.45), "backend.nms_threshold")
     if float(backend.get("nms_threshold", 0.45)) != 0.45:
@@ -486,6 +574,7 @@ def load(path: str, *, partial: bool = False, allow_dev: bool = False) -> BaseCo
         mqtt=merged["mqtt"], health=merged["health"],
         streams_file=merged["streams_file"], streams=merged["streams"],
         app=merged["app"], dev=merged["dev"], source_path=str(path),
+        stage2=copy.deepcopy(merged.get("stage2")),
     )
 
 
@@ -507,4 +596,6 @@ def runtime_config(cfg: BaseConfig, shard_index: int) -> dict:
         # §6.12: the native child reads dev limits (max_fps / max_streams)
         # from this file; include `dev` only in dev mode.
         out["dev"] = copy.deepcopy(cfg.dev)
+    if cfg.stage2 is not None:
+        out["stage2"] = copy.deepcopy(cfg.stage2)
     return out

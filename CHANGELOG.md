@@ -19,6 +19,24 @@
 
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
+- **Two-stage text recognition**: the `stage2` stream analyzer crops each
+  tracked detection and runs a recognition model (`cpu`, `rknn`); a top-level
+  `stage2` block enables `infer_image` on a single JPEG, and `Hello` reports
+  `stage2_ready`. Decoders: `ctc` (default) and `slot_argmax` (fixed slots, with
+  `pad_char` and `prob_output`). `backend: "cpu"` runs recognition on ONNX
+  Runtime while detection stays on the NPU.
+- **Built-in `text_vote` analyzer**: per-track voting and de-duplication of
+  `stage2` text.
+- **`backend.decoder.grid_center_activation`** (`sigmoid` / `none`) for YOLOX
+  exports whose grid centers are already decoded.
+- **`backend.align: "top_left"`** is accepted for the backends that implement it
+  (`cpu`, `rknn`); other backends still accept only `center`.
+- **`MqttLite::publish_confirmed`**: QoS 1 publish with a delivery callback.
+- Streams are now added on a worker thread, so opening one source no longer
+  blocks control commands for the others.
+- `docker/base-rk.Dockerfile`: optional `APT_MIRROR`, `ORT_URL` and `BUILD_JOBS`
+  build arguments; adds `gstreamer1.0-plugins-bad` for `h264parse`/`h265parse`.
+
 - **Built-in `slot_coverage` analyzer**: convex-polygon parking-slot
   occupancy analyzer using the lower half of detection boxes with hysteresis,
   per-slot/global hold timers (`hold_s`, `occupied_hold_s`, `free_hold_s`),

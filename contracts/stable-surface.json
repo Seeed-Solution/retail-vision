@@ -152,6 +152,18 @@
     "reason"
    ]
   },
+  "text_vote": {
+   "text_read": [
+    "bbox",
+    "best_seq",
+    "conf",
+    "flushed",
+    "frames",
+    "min_char_conf",
+    "text",
+    "votes"
+   ]
+  },
   "zone": {
    "zone_dwell": [
     "class_id",
@@ -390,6 +402,10 @@
     "runtime_version": {
      "default": "required",
      "type": "str"
+    },
+    "stage2_ready": {
+     "default": "False",
+     "type": "bool"
     }
    },
    "LetterboxGeom": {
@@ -685,6 +701,13 @@
       "decoder": {
        "additionalProperties": false,
        "properties": {
+        "grid_center_activation": {
+         "default": "sigmoid",
+         "enum": [
+          "none",
+          "sigmoid"
+         ]
+        },
         "keypoints": {
          "default": 17,
          "minimum": 0,
@@ -992,6 +1015,136 @@
     },
     "schema": {
      "const": "vb.config/1"
+    },
+    "stage2": {
+     "additionalProperties": false,
+     "properties": {
+      "backend": {
+       "enum": [
+        "",
+        "cpu"
+       ]
+      },
+      "charset": {
+       "items": {
+        "type": "string"
+       },
+       "minItems": 2,
+       "type": "array"
+      },
+      "classes": {
+       "items": {
+        "maximum": 2147483647,
+        "minimum": 0,
+        "type": "integer"
+       },
+       "type": "array"
+      },
+      "color": {
+       "enum": [
+        "rgb",
+        "bgr"
+       ]
+      },
+      "ctc_layout": {
+       "enum": [
+        "ct",
+        "tc"
+       ]
+      },
+      "decoder": {
+       "enum": [
+        "ctc",
+        "slot_argmax"
+       ]
+      },
+      "expand": {
+       "maximum": 0.5,
+       "minimum": 0,
+       "type": "number"
+      },
+      "fallback_cpu": {
+       "type": "boolean"
+      },
+      "input_hw": {
+       "items": {
+        "maximum": 4096,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "max_crops_per_frame": {
+       "maximum": 16,
+       "minimum": 1,
+       "type": "integer"
+      },
+      "max_per_track": {
+       "maximum": 64,
+       "minimum": 1,
+       "type": "integer"
+      },
+      "mean": {
+       "items": {
+        "type": "number"
+       },
+       "maxItems": 3,
+       "minItems": 3,
+       "type": "array"
+      },
+      "min_gap_s": {
+       "minimum": 0,
+       "type": "number"
+      },
+      "min_score": {
+       "maximum": 1,
+       "minimum": 0,
+       "type": "number"
+      },
+      "model_path": {
+       "minLength": 1,
+       "type": "string"
+      },
+      "pad_char": {
+       "type": "string"
+      },
+      "prob_output": {
+       "type": "boolean"
+      },
+      "roi": {
+       "items": {
+        "items": {
+         "maximum": 1,
+         "minimum": 0,
+         "type": "number"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "type": "array"
+       },
+       "maxItems": 16,
+       "minItems": 3,
+       "type": [
+        "array",
+        "null"
+       ]
+      },
+      "scale": {
+       "exclusiveMinimum": 0,
+       "type": "number"
+      }
+     },
+     "required": [
+      "charset",
+      "input_hw",
+      "model_path"
+     ],
+     "type": [
+      "object",
+      "null"
+     ]
     },
     "state_dir": {
      "default": "/data/vb",

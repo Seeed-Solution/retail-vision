@@ -272,7 +272,8 @@ def _run_fixture(lib: ctypes.CDLL, path: Path) -> None:
 def _builtin_fixture_paths() -> list[Path]:
     return sorted(
         p for p in FIXTURE_DIR.glob("*.json")
-        if p.name != "plugin_count.json"
+        # text_vote_basic needs a stage2 recognizer, which the C ABI does not have.
+        if p.name not in {"plugin_count.json", "text_vote_basic.json"}
     )
 
 
