@@ -154,6 +154,7 @@ struct RuntimeConfig {
     double open_timeout_s = 5.0;
     double reconnect_delay_s = 1.0;
     double status_interval_s = 1.0;
+    float score_threshold = 0.35f;          // for streams that do not set their own
     TrackerConfig tracker;
     // §6.6 `tracker.enabled` (default true). When false the runtime builds no
     // per-stream tracking: every detection is passed to the analyzer chain

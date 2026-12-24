@@ -109,3 +109,6 @@ Fixture: `wire_tensor_case1.json` carries tensor bytes as `data_hex` plus a
 One UTF-8 JSON object per line, each with a `req` id: `add`, `remove`,
 `set_threshold`, `configure_analyzer`, `snapshot`, `stop`, `infer_image`.
 Single-line limit 2 MiB (enforced by the runtime, not the codec).
+
+In `add`, `stream.score_threshold` is optional. Null or absent, the stream uses
+`backend.score_threshold` from the runtime config, or 0.35 if that is unset too.

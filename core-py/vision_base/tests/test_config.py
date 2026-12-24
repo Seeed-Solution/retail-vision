@@ -355,6 +355,17 @@ def test_runtime_config_deep_copy():
     assert cfg.backend["score_threshold"] == 0.35
 
 
+def test_runtime_config_carries_accepted_values():
+    cfg = load(str(FIXTURES / "config_valid" / "full.json"))
+    cfg.backend["score_threshold"] = 0.3
+    cfg.runtime["reconnect_delay_s"] = 7.0
+    cfg.tracker["class_aware"] = False
+    rt = runtime_config(cfg, 0)
+    assert rt["backend"]["score_threshold"] == 0.3
+    assert rt["reconnect_delay_s"] == 7.0
+    assert rt["tracker"]["class_aware"] is False
+
+
 def test_streams_file_overrides_streams(tmp_path):
     cfg_raw = json.loads((FIXTURES / "config_valid" / "synthetic.json").read_text())
     streams_file = tmp_path / "streams.json"
