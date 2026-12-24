@@ -27,11 +27,11 @@ FROM ${ARTIFACT_IMAGE} AS vb-artifact
 
 FROM ${RUNTIME_BASE} AS runtime
 ARG VB_RUNTIME_SHA256
+# Ubuntu ports archive, e.g. http://mirrors.aliyun.com/ubuntu-ports inside China.
+ARG APT_MIRROR=http://ports.ubuntu.com/ubuntu-ports
 ENV DEBIAN_FRONTEND=noninteractive
 RUN sed -i \
-      -e 's|http://ports.ubuntu.com/ubuntu-ports|http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports|g' \
-      -e 's|http://archive.ubuntu.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
-      -e 's|http://security.ubuntu.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' \
+      -e "s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" \
       /etc/apt/sources.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
