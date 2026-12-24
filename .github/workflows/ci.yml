@@ -44,7 +44,7 @@ jobs:
       - name: Original-resolution source (needs OpenCV)
         run: |
           pip install opencv-python-headless
-          python -m pytest core-py/retail_core/tests/test_native_source.py -q
+          PYTHONPATH=core-py python -m pytest core-py/retail_core/tests/test_native_source.py -q
 
   core-cpp:
     name: core-cpp (shared logic)
