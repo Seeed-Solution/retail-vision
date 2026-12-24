@@ -1,6 +1,7 @@
 // Core shared types of the native compute core (spec BASE-1 §6.1, subset for M1.3/M1.4).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <stdexcept>
@@ -9,6 +10,19 @@
 namespace vb {
 
 enum class Align : uint8_t { Center = 0, TopLeft = 1 };
+
+// Class ids that name the same kind of object (e.g. COCO car/bus/truck).
+// NMS and the tracker treat the members of one group as one class; ids in no
+// group only match themselves.
+using ClassGroups = std::vector<std::vector<int>>;
+
+inline bool same_class_group(int a, int b, const ClassGroups& groups) {
+    if (a == b) return true;
+    for (const auto& g : groups)
+        if (std::find(g.begin(), g.end(), a) != g.end())
+            return std::find(g.begin(), g.end(), b) != g.end();
+    return false;
+}
 
 inline Align align_from_int(int v) {
     if (v == 0) return Align::Center;

@@ -14,6 +14,7 @@
 
 #include "vb/analyzer.h"
 #include "vb/json.h"
+#include "vb/decoder.h"
 #include "vb/letterbox.h"
 #include "vb/tracker.h"
 
@@ -121,7 +122,7 @@ bool parse_tracker_cfg(const vb::Json& root, bool& enabled,
                        vb::TrackerConfig& cfg, std::string& err) {
     static const std::unordered_set<std::string> kKeys = {
         "enabled", "iou_threshold", "dist_threshold", "max_misses",
-        "max_lost_s", "min_hits", "class_aware", "anchor",
+        "max_lost_s", "min_hits", "class_aware", "class_groups", "anchor",
     };
     enabled = true;
     auto it = root.find("tracker");
@@ -151,6 +152,11 @@ bool parse_tracker_cfg(const vb::Json& root, bool& enabled,
         return false;
     }
     if (!read_opt_bool(*it, "class_aware", cfg.class_aware, cfg.class_aware, err)) {
+        return false;
+    }
+    // The C ABI takes detections, not a decoder, so the groups sit on the tracker.
+    if (!vb::parse_class_groups(*it, std::numeric_limits<int>::max(), "tracker",
+                                cfg.class_groups, err)) {
         return false;
     }
     auto anc = it->find("anchor");

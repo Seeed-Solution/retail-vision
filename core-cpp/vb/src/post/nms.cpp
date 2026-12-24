@@ -24,7 +24,7 @@ float iou(const Detection& a, const Detection& b) {
 }  // namespace
 
 void nms(std::vector<Detection>& dets, std::vector<Keypoint>& kpts, float iou_th,
-         bool class_aware) {
+         bool class_aware, const ClassGroups& groups) {
     std::vector<size_t> order(dets.size());
     for (size_t i = 0; i < dets.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(),
@@ -40,7 +40,8 @@ void nms(std::vector<Detection>& dets, std::vector<Keypoint>& kpts, float iou_th
         for (size_t oj : order) {
             if (oj == oi || suppressed[oj]) continue;
             const Detection& other = dets[oj];
-            if (class_aware && keep.class_id != other.class_id) continue;
+            if (class_aware && !same_class_group(keep.class_id, other.class_id, groups))
+                continue;
             if (iou(keep, other) > iou_th) suppressed[oj] = 1;
         }
         Detection d = keep;

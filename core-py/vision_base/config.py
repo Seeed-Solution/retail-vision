@@ -16,7 +16,7 @@ SCHEMA_ID = "vb.config/1"
 STREAM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DECODER_TYPES = {"yolox", "yolov8", "yolov8_dfl", "yolo_pose", "classify", "raw"}
 DECODER_KEYS = {"type", "num_classes", "reg_max", "strides", "keypoints",
-                "top_k", "softmax", "grid_center_activation"}
+                "top_k", "softmax", "grid_center_activation", "class_groups"}
 STAGE2_KEYS = {
     "model_path", "input_hw", "charset", "color", "ctc_layout", "decoder",
     "pad_char", "prob_output", "backend", "fallback_cpu", "scale", "mean",
@@ -236,10 +236,27 @@ def _check_decoder(backend: dict, tracker: dict, data: dict) -> None:
         _err("backend.decoder.strides", "must be a non-empty array of positive integers")
     _check_int(dec.get("keypoints", 17), "backend.decoder.keypoints", minimum=0)
     _check_int(dec.get("top_k", 1), "backend.decoder.top_k", minimum=1)
+    _check_class_groups(dec, t)
     if not isinstance(dec.get("softmax", True), bool):
         _err("backend.decoder.softmax", "must be a boolean")
     if t == "classify" and tracker.get("enabled", True):
         _err("backend.decoder", "classify decoder requires tracker.enabled=false")
+
+
+def _check_class_groups(dec: dict, decoder_type: str) -> None:
+    groups = dec.get("class_groups")
+    if groups is None:
+        return
+    path, n = "backend.decoder.class_groups", dec.get("num_classes", 80)
+    if (not isinstance(groups, list)
+            or any(not isinstance(g, list) or len(g) < 2 for g in groups)
+            or any(isinstance(c, bool) or not isinstance(c, int) or not 0 <= c < n
+                   for g in groups for c in g)
+            or len({c for g in groups for c in g}) != sum(map(len, groups))):
+        _err(path, "must be an array of disjoint groups of at least two class "
+             f"ids in 0..{n - 1}")
+    if groups and decoder_type in ("classify", "raw"):
+        _err(path, "only applies to detection decoders")
 
 
 def _check_dev(data: dict, *, allow_dev: bool) -> None:

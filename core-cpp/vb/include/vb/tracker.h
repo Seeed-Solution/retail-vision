@@ -31,7 +31,8 @@ struct TrackerConfig {
     float max_lost_s = 0.0f;        // 0 = do not remove by wall time; >0 also remove when
                                     // t - last_seen_s > max_lost_s
     int min_hits = 1;               // track appears in the returned alive list once hits >= min_hits
-    bool class_aware = true;        // different class_id never matches
+    bool class_aware = true;        // different class_id never matches...
+    ClassGroups class_groups;       // ...unless both ids are in the same group
     enum Anchor { Center, BottomCenter } anchor = Center;
 };
 

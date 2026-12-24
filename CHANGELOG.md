@@ -19,6 +19,9 @@
 
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
+- **`backend.decoder.class_groups`** (C ABI: `tracker.class_groups`): groups of
+  class ids that NMS and the tracker treat as one class, so a vehicle detected as
+  both car and truck is counted once. Off by default.
 - **Two-stage text recognition**: the `stage2` stream analyzer crops each
   tracked detection and runs a recognition model (`cpu`, `rknn`); a top-level
   `stage2` block enables `infer_image` on a single JPEG, and `Hello` reports

@@ -287,6 +287,39 @@ def test_runtime_config_uses_custom_open_timeout(tmp_path):
     assert rt["open_timeout_s"] == 12.0
     assert "streams" not in rt
 
+def _with_class_groups(tmp_path, groups, decoder_type="yolox"):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["backend"]["decoder"] = {"type": decoder_type, "class_groups": groups}
+    if decoder_type == "classify":
+        raw.setdefault("tracker", {})["enabled"] = False
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    return raw, str(path)
+
+
+@pytest.mark.parametrize("groups", [None, [], [[2, 5, 7]], [[2, 7], [0, 1]]])
+def test_class_groups_reach_native_config(tmp_path, groups):
+    raw, path = _with_class_groups(tmp_path, groups)
+    jsonschema.validate(raw, SCHEMA)
+    native = runtime_config(load(path), 0)
+    assert native["backend"]["decoder"]["class_groups"] == groups
+
+
+@pytest.mark.parametrize("groups", [
+    7, [2, 7], [[2]], [[2, 2]], [[2, 7], [7, 5]], [[2, 80]], [[-1, 2]],
+    [[2, 7.5]], [[2, "7"]], [[True, 2]]])
+def test_class_groups_rejects_invalid(tmp_path, groups):
+    _, path = _with_class_groups(tmp_path, groups)
+    with pytest.raises(ConfigError, match=r"backend\.decoder\.class_groups"):
+        load(path)
+
+
+def test_class_groups_rejects_classify(tmp_path):
+    _, path = _with_class_groups(tmp_path, [[0, 1]], "classify")
+    with pytest.raises(ConfigError, match="only applies to detection decoders"):
+        load(path)
+
+
 def test_decoder_config_validation():
     """M1.15b: exact spec error strings for classify/ctc."""
     invalid = FIXTURES / "config_invalid"

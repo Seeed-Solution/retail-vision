@@ -48,6 +48,14 @@
    ]
   },
   {
+   "name": "class_groups_same_id_inside_group_only",
+   "description": "Classes 2/5/7 form one group: a detection that changes between them keeps its id, class 3 does not match it.",
+   "config": {"class_aware": true, "class_groups": [[2, 5, 7]]},
+   "fps": 10,
+   "frames": [[[0.5, 0.5, 0.1, 0.1, 0.9, 2]], [[0.5, 0.5, 0.1, 0.1, 0.9, 7]], [[0.5, 0.5, 0.1, 0.1, 0.9, 5]], [[0.5, 0.5, 0.1, 0.1, 0.9, 3]]],
+   "expect": [{"frame": 0, "track_ids": [1]}, {"frame": 1, "track_ids": [1]}, {"frame": 2, "track_ids": [1]}, {"frame": 3, "track_ids": [2]}]
+  },
+  {
    "name": "max_lost_s_time_based_removal",
    "config": {"max_misses": 100, "max_lost_s": 0.3},
    "fps": 10,

@@ -13,6 +13,7 @@
 
 #include "vb/types.h"
 #include "vb/backend.h"  // DetectionResult
+#include "vb/json.h"
 
 namespace vb {
 
@@ -30,6 +31,9 @@ struct DecodeSpec {
     // Raw YOLOX grid-head center values are either logits (legacy RK model
     // zoo convention) or already decoded offsets (standard YOLOX export).
     GridCenterActivation grid_center_activation = GridCenterActivation::Sigmoid;
+    // Classes suppressed together by NMS. The runtime hands the same groups to
+    // the tracker, so a class change inside a group keeps the track id.
+    ClassGroups class_groups;
 };
 
 // One model output tensor with the batch dimension already removed,
@@ -58,6 +62,12 @@ public:
                         float score, float nms, DetectionResult& out,
                         std::string& err) = 0;
 };
+
+// Parses `class_groups` of `owner` (an object): an array of disjoint groups of
+// at least two class ids each, every id in [0, num_classes). Absent or null
+// leaves `out` empty. Errors are prefixed with `path`.
+bool parse_class_groups(const Json& owner, int num_classes, const std::string& path,
+                        ClassGroups& out, std::string& err);
 
 // Empty (or missing) decoder_json -> nullptr, err empty (adapter default).
 // Errors: unknown type, "ctc" (stage2-only), bad parameters.
