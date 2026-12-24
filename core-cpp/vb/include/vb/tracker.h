@@ -67,8 +67,6 @@ private:
     std::vector<Track> tracks_;     // insertion order == ascending id
     std::vector<Track> alive_;
     uint32_t next_id_ = 1;
-    double last_t_ = 0;
-    bool has_t_ = false;
 };
 
 }  // namespace vb

@@ -261,8 +261,6 @@ void Tracker::reset() {
     tracks_.clear();
     alive_.clear();
     next_id_ = 1;
-    last_t_ = 0;
-    has_t_ = false;
 }
 
 void Tracker::update_velocity(Track& tr, float ncx, float ncy, double dt) {
@@ -288,9 +286,6 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
                                           double t_mono_s,
                                           std::vector<uint32_t>& removed) {
     removed.clear();
-    double dt = has_t_ ? (t_mono_s - last_t_) : 0.0;
-    last_t_ = t_mono_s;
-    has_t_ = true;
 
     // Tracks ordered by descending hits, then insertion (ascending id), stable.
     std::vector<size_t> order(tracks_.size());
@@ -377,7 +372,9 @@ const std::vector<Track>& Tracker::update(std::vector<Detection>& dets,
         if (d < 0) continue;
         Track& tr = tracks_[i];
         Detection nd = dets[d];
-        update_velocity(tr, nd.cx, nd.cy, dt);
+        // Displacement is measured from the last associated detection, so after
+        // missed frames it spans more than one frame interval.
+        update_velocity(tr, nd.cx, nd.cy, t_mono_s - tr.last_seen_s);
         tr.det = nd;
         tr.kpts.clear();
         uint32_t off = nd.kpt_offset, cnt = nd.kpt_count;

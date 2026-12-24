@@ -17,6 +17,14 @@
   Python video sources; URLs are reduced to scheme and host.
 - `numpy` is now a declared dependency.
 
+### Fixes
+
+- **Tracker velocity after missed frames**: the displacement since the last
+  detection was divided by one frame interval instead of the time since that
+  detection. The estimate was too high by the number of missed frames, so a
+  coasting track could be predicted across a line before the object got there and
+  be counted again under a new id. This applies to every configuration.
+
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
 - **`backend.decoder.class_groups`** (C ABI: `tracker.class_groups`): groups of
