@@ -8,6 +8,7 @@
 
 #include "detection_box.h"
 #include "geometry.h"
+#include "line_counter.h"
 
 namespace retail_vision {
 
@@ -61,6 +62,11 @@ struct TrackedPerson {
     int stationary_frames = 0;
     int lost_frames = 0;
 
+    // Detection the next velocity sample is measured from
+    float vel_ref_time = 0.0f;
+    float vel_ref_x = 0.0f;
+    float vel_ref_y = 0.0f;
+
     // Velocity accumulator for avg_speed
     float speed_sum = 0.0f;
     int speed_samples = 0;
@@ -74,9 +80,12 @@ struct TrackerConfig {
     float dist_threshold = 0.15f;       // Max center-distance (normalized) for fallback matching
     int max_lost_frames_center = 90;    // ~3s at 30fps for center tracks
     int max_lost_frames_edge = 15;      // ~0.5s for edge tracks
+    float max_lost_s = 15.0f;           // frames stop counting while the stream is down
 
-    // Velocity EMA
-    float vel_alpha = 0.08f;
+    // Velocity EMA, sampled over vel_sample_s: between two frames the box jitter
+    // is as large as the step. vel_alpha is the weight of one such sample.
+    float vel_sample_s = 0.2f;
+    float vel_alpha = 0.5f;
     float vel_alpha_sudden = 0.6f;
     float velocity_zero_threshold = 3.0f;
 
@@ -103,6 +112,12 @@ struct TrackerConfig {
 
     // Person height for m/s estimation
     float avg_person_height_m = 1.7f;
+
+    // Entry line: see LineRule. A lost track moves on at its last velocity for up
+    // to line_coast_s, so a person hidden while crossing still counts.
+    float line_band = 0.01f;
+    float line_confirm_s = 0.2f;
+    float line_coast_s = 3.0f;
 };
 
 // Zone occupancy counts
@@ -155,7 +170,8 @@ private:
         const std::vector<DetectionBox>& detections
     ) const;
 
-    void updateVelocity(TrackedPerson& track, const DetectionBox& new_det, float dt);
+    void updateVelocity(TrackedPerson& track, const DetectionBox& new_det, float current_time);
+    void countCrossings(float current_time);
     void updateDwellState(TrackedPerson& track, float current_time);
     void updateStationaryFrames(TrackedPerson& track, bool is_stationary);
     bool isNearEdge(const DetectionBox& det) const;
@@ -176,8 +192,7 @@ private:
 
     // Optional entry line for directed crossing counts (foot points).
     bool line_enabled_ = false;
-    geom::Point line_a_ { 0.0f, 0.0f };
-    geom::Point line_b_ { 0.0f, 0.0f };
+    LineCounter line_;
     bool line_ab_in_ = true;
 };
 

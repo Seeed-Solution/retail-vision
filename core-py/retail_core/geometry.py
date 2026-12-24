@@ -1,4 +1,4 @@
-"""Polygon and directed-segment helpers.
+"""Polygon helper.
 
 Pure analytics logic: no inference SDK, no board library, no I/O.
 Behaviour authority is the reCamera C++ implementation at
@@ -19,22 +19,3 @@ def point_in_polygon(px, py, polygon):
                 inside = not inside
         j = i
     return inside
-
-
-def _cross(ax, ay, bx, by, px, py):
-    return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
-
-
-def segment_crossing(ax, ay, bx, by, p0x, p0y, p1x, p1y):
-    """Directed crossing of p0->p1 over segment a->b. +1 left->right, -1 right->left."""
-    d0 = _cross(ax, ay, bx, by, p0x, p0y)
-    d1 = _cross(ax, ay, bx, by, p1x, p1y)
-    if (d0 > 0) == (d1 > 0) or d0 == 0 or d1 == 0:
-        return 0
-    e0 = _cross(p0x, p0y, p1x, p1y, ax, ay)
-    e1 = _cross(p0x, p0y, p1x, p1y, bx, by)
-    if (e0 > 0) == (e1 > 0):
-        return 0
-    return -1 if d0 > 0 else 1
-
-

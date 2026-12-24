@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "line_counter.h"
 #include "nlohmann/json.hpp"
 #include "person_tracker.h"
 
@@ -72,13 +73,52 @@ void run_case(const std::string& name, const Json& c, const Json& expect) {
     }
 }
 
+// contracts/fixtures/vb/analyzers/line_cross_*.json
+void run_line_case(const std::string& name, const Json& c) {
+    const Json& cfg = c.at("config");
+    const Json& line = cfg.at("lines").at(0);
+    LineRule rule;
+    rule.band = cfg.value("band", rule.band);
+    rule.segment_margin = cfg.value("segment_margin", rule.segment_margin);
+    rule.min_travel = cfg.value("min_travel", rule.min_travel);
+    rule.reborn_window_s = cfg.value("reborn_window_s", rule.reborn_window_s);
+    rule.reborn_dist = cfg.value("reborn_dist", rule.reborn_dist);
+    rule.min_track_frames = cfg.value("min_track_frames", rule.min_track_frames);
+    rule.confirm_s = cfg.value("confirm_s", rule.confirm_s);
+    LineCounter counter(line.at("a").get<geom::Point>(), line.at("b").get<geom::Point>(), rule);
+    Json got = Json::array(), want = Json::array();
+    for (const Json& frame : c.at("frames")) {
+        const double now = frame.at("t").get<double>();
+        for (const Json& tr : frame.at("tracks")) {
+            const int id = tr.at("track_id").get<int>();
+            const double lost_s =
+                tr.at("misses").get<int>() ? now - tr.at("last_seen").get<double>() : 0.0;
+            const double x = tr.at("cx").get<double>() + tr.value("vx", 0.0) * lost_s;
+            const double y = tr.at("cy").get<double>() + tr.at("h").get<double>() / 2 +
+                             tr.value("vy", 0.0) * lost_s;
+            const int dir = counter.update(id, static_cast<float>(x), static_cast<float>(y), now);
+            if (dir) got.push_back({frame.at("seq"), id, dir > 0 ? "forward" : "backward"});
+        }
+        for (const Json& id : frame.value("removed", Json::array())) {
+            counter.remove(id.get<int>(), now);
+        }
+    }
+    for (const Json& e : c.at("expect_events")) {
+        want.push_back({e.at("seq"), e.at("track_id"), e.at("fields").at("direction")});
+    }
+    check(got == want, name + ": got " + got.dump() + ", want " + want.dump());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int cases = 0;
     for (int i = 1; i < argc; ++i) {
         const Json j = Json::parse(std::ifstream(argv[i]));
-        if (j.contains("cases")) {
+        if (j.contains("analyzer")) {
+            run_line_case(argv[i], j);
+            ++cases;
+        } else if (j.contains("cases")) {
             for (const auto& c : j["cases"]) {
                 run_case(c.at("name").get<std::string>(), c, c.at("expect"));
                 ++cases;

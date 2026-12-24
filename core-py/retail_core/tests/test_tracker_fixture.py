@@ -8,7 +8,8 @@ Python implementations against each other rather than only pinning the port.
 `fixtures/tracker_sequence.json` holds the detection-box sequence and the
 expected per-frame track ids and dwell states; `fixtures/tracker_gaps.json` adds
 speed checks for people who are missed on some frames. test_cpp_tracker builds
-tools/tracker_fixture_test.cpp and runs both files through the C++ tracker.
+tools/tracker_fixture_test.cpp and runs both files, and the line_cross fixtures of
+test_line_counter.py, through the C++ tracker.
 
 Run: python3 -m pytest core-py/retail_core/tests -q
   or python3 core-py/retail_core/tests/test_tracker_fixture.py
@@ -106,7 +107,9 @@ def test_cpp_tracker(tmp_path):
     subprocess.run(["c++", "-std=c++17", "-Wall", f"-I{core}", f"-I{core / 'vb/third_party'}",
                     root / "tools/tracker_fixture_test.cpp", core / "person_tracker.cpp",
                     "-o", program], check=True)
-    result = subprocess.run([program, FIXTURE, GAPS], capture_output=True, text=True)
+    fixtures = [FIXTURE, GAPS, *(root / "contracts/fixtures/vb/analyzers").glob("line_cross_*.json"),
+                *FIXTURE.parent.glob("line_confirm_*.json")]
+    result = subprocess.run([program, *fixtures], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout
 
 

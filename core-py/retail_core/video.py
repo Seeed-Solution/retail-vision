@@ -103,6 +103,8 @@ def resize_nearest(image: np.ndarray, out_w: int, out_h: int):
 
 
 class _GstBase:
+    reconnects = False      # a lost stream needs close() and a new start()
+
     def __init__(self, url, size=640, transport="tcp", codec="h264",
                  latency_ms=100, appsink_timeout_ms=2000, appsink_queue=3, **_):
         self.url = url
@@ -282,6 +284,7 @@ class OpenCVFFmpeg:
     """
 
     backend_name = "cv2_ffmpeg"
+    reconnects = True
 
     def __init__(self, url, size=640, transport="tcp", read_timeout_ms=5000,
                  reopen_delay_ms=1000, read_failure_limit=10, native=False,
@@ -403,6 +406,14 @@ class OpenCVFFmpeg:
 
 
 class FallbackVideoSource:
+    """Chooses the decoder at startup, then keeps it across stream outages.
+
+    Until the first frame a failure means the decoder may not work here, so the
+    fallback is tried and, without one, the error ends the process. After that a
+    failure means the stream was lost: the same decoder is reopened until frames
+    return, and the caller keeps its counts.
+    """
+
     def __init__(self, primary, fallback=None, strict=False, failure_limit=3):
         self.primary = primary
         self.fallback = fallback
@@ -410,6 +421,8 @@ class FallbackVideoSource:
         self.failure_limit = max(1, int(failure_limit))
         self.active = primary
         self.failures = 0
+        self.delivered = False
+        self.lost = False
 
     @property
     def active_backend(self):
@@ -417,34 +430,44 @@ class FallbackVideoSource:
 
     def _switch(self, exc):
         if self.strict or self.fallback is None or self.active is self.fallback:
-            if exc:
-                raise exc
-            return
+            raise exc
         self.active.close()
         self.active = self.fallback
         self.failures = 0
         print(f"[video] primary failed, switching to {self.active_backend}: {exc}", flush=True)
 
+    def _fail(self, exc):
+        if not self.delivered:
+            self._switch(exc)
+            return
+        self.failures = 0
+        self.active.close()
+        if not self.lost:
+            self.lost = True
+            print(f"[video] stream lost, reconnecting with {self.active_backend}: {exc}", flush=True)
+
     def read(self):
         try:
             frame = self.active.read()
         except Exception as exc:
-            self._switch(exc)
+            self._fail(exc)
             return None
         if frame is not None:
             self.failures = 0
+            self.delivered = True
+            if self.lost:
+                self.lost = False
+                print(f"[video] stream back on {self.active_backend}", flush=True)
             return frame
         self.failures += 1
-        if self.failures >= self.failure_limit:
-            self._switch(RuntimeError(f"{self.active_backend} returned no frame {self.failures} times"))
+        if self.failures >= self.failure_limit and not self.active.reconnects:
+            self._fail(RuntimeError(f"{self.active_backend} returned no frame {self.failures} times"))
         return None
 
     def close(self):
         self.active.close()
         if self.fallback is not None and self.fallback is not self.active:
             self.fallback.close()
-
-
 
 
 _SOURCES = {}
