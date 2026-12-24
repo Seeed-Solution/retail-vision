@@ -25,6 +25,17 @@
   coasting track could be predicted across a line before the object got there and
   be counted again under a new id. This applies to every configuration.
 
+- **`backend.score_threshold` now takes effect**: it was validated but never
+  used, so a stream without its own threshold always ran at 0.35. The order is
+  now `streams[].score_threshold`, then `backend.score_threshold`, then 0.35.
+  **Behaviour change** for configurations whose `backend.score_threshold` is not
+  0.35 and whose streams leave theirs null or absent. To keep the previous
+  behaviour, set `backend.score_threshold` to 0.35.
+- **`tracker.class_aware: false` now takes effect**: the runtime ignored the
+  boolean and always matched per class. `true` (the default) is unchanged.
+- **`runtime.reconnect_delay_s` now reaches the runtime** when it is started by
+  `vision_base`; it always waited 1 second before. The default is still 1 second.
+
 ### Additive changes (within `vb.config/1` / 0.1.x)
 
 - **`backend.decoder.class_groups`** (C ABI: `tracker.class_groups`): groups of

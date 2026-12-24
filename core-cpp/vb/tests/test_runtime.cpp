@@ -798,6 +798,31 @@ int main(int argc, char** argv) {
         std::printf("held stream does not block others: OK\n");
     }
 
+    // ---- 8b) stream threshold, else backend.score_threshold, else 0.35 ----
+    for (bool configured : {true, false}) {
+        Writer w;
+        Capture cap;
+        cap.install(w);
+        Json backend{{"name", "synthetic"}, {"max_batch", 1}, {"infer_ms", 0}};
+        if (configured) backend["score_threshold"] = 0.2;
+        auto rt = make_runtime(w, Json{{"backend", backend}});
+        std::string err;
+        CHECK(rt->start(err));
+        const double fallback = configured ? 0.2 : 0.35;
+        const std::vector<std::pair<Json, double>> cases{
+            {Json(), fallback}, {Json("absent"), fallback}, {Json(0.5), 0.5}, {Json(0.0), 0.0}};
+        for (uint32_t i = 0; i < cases.size(); ++i) {
+            Json line = add_line(i, "synthetic://?w=64&h=48&fps=60", Json::array());
+            if (cases[i].first.is_string()) line["stream"].erase("score_threshold");
+            else line["stream"]["score_threshold"] = cases[i].first;
+            rt->handle_line(line);
+            CHECK(wait_until([&] { return rt->stream(i) != nullptr; }));
+            CHECK_NEAR(rt->stream(i)->spec.score_threshold, cases[i].second, 1e-6);
+        }
+        rt->stop();
+        w.stop();
+    }
+
     // ---- 9) set_threshold semantics ---------------------------------------
     {
         Writer w;

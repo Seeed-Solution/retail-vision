@@ -62,7 +62,8 @@
           "minItems": 2, "maxItems": 2, "default": [640, 640]
         },
         "align": { "enum": ["center", "top_left"], "default": "center" },
-        "score_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35 },
+        "score_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35,
+          "description": "Minimum detection score for streams that do not set streams[].score_threshold." },
         "nms_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.45 },
         "options": { "type": "object", "default": {} },
         "decoder": {
@@ -173,7 +174,8 @@
           "url": { "type": "string", "minLength": 1 },
           "name": { "type": "string", "default": "" },
           "transport": { "enum": ["tcp", "udp"], "default": "tcp" },
-          "score_threshold": { "type": ["number", "null"], "minimum": 0, "maximum": 1, "default": null },
+          "score_threshold": { "type": ["number", "null"], "minimum": 0, "maximum": 1, "default": null,
+            "description": "Minimum detection score for this stream; null or absent uses backend.score_threshold." },
           "options": {
             "type": "object",
             "properties": {
