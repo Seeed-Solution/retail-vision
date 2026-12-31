@@ -343,7 +343,13 @@ if(VB_TESTS)
         add_executable(test_gst_demux_bridge tests/test_gst_demux_bridge.cpp)
         target_link_libraries(test_gst_demux_bridge PRIVATE vb_core PkgConfig::GST)
         add_test(NAME gst_demux_bridge COMMAND test_gst_demux_bridge)
+
+        add_executable(test_file_source tests/test_file_source.cpp)
+        target_link_libraries(test_file_source PRIVATE vb_core PkgConfig::GST)
+        add_test(NAME file_source COMMAND test_file_source)
+        set_tests_properties(file_source PROPERTIES TIMEOUT 240)
     endif()
+
 
     add_executable(test_decoder tests/test_decoder.cpp)
     target_link_libraries(test_decoder PRIVATE vb_core)
