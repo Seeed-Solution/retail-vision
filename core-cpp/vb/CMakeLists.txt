@@ -68,10 +68,12 @@ add_library(vb_core STATIC
     src/stage2.cpp
     src/backend_registry.cpp
     src/sources/synthetic.cpp
+    src/sources/offline_source.cpp
     src/dev_tensor.cpp
     src/snapshot.cpp
     src/out/standalone.cpp
     src/out/event_json.cpp
+    src/out/offline_export.cpp
     src/out/jsonl_out.h
     src/out/mqtt_lite.cpp
 )
@@ -100,7 +102,7 @@ if(VB_WITH_GST)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GST REQUIRED IMPORTED_TARGET
         gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
-    target_sources(vb_core PRIVATE src/sources/gst_source.cpp)
+    target_sources(vb_core PRIVATE src/sources/gst_source.cpp src/sources/gst_offline_util.cpp)
     target_compile_definitions(vb_core PRIVATE VB_WITH_GST=1)
     target_link_libraries(vb_core PRIVATE PkgConfig::GST)
     message(STATUS "vb: GStreamer frame source enabled")
@@ -294,6 +296,18 @@ if(VB_TESTS)
     add_executable(test_out tests/test_out.cpp)
     target_link_libraries(test_out PRIVATE vb_core)
     add_test(NAME out COMMAND test_out)
+
+    add_executable(test_offline tests/test_offline.cpp)
+    target_link_libraries(test_offline PRIVATE vb_core)
+    if(TARGET vb_cpu)
+        target_link_libraries(test_offline PRIVATE vb_cpu)
+        target_compile_definitions(test_offline PRIVATE VB_HAVE_CPU_BACKEND=1)
+    endif()
+    if(VB_WITH_GST)
+        target_compile_definitions(test_offline PRIVATE VB_WITH_GST=1)
+        target_link_libraries(test_offline PRIVATE PkgConfig::GST)
+    endif()
+    add_test(NAME offline COMMAND test_offline $<TARGET_FILE:vb-runtime> ${CMAKE_CURRENT_BINARY_DIR}/const.onnx)
 
     add_executable(test_runtime tests/test_runtime.cpp)
     target_link_libraries(test_runtime PRIVATE vb_core)
