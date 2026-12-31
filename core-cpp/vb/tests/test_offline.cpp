@@ -490,7 +490,7 @@ void test_hailo_letterbox_and_e2e(const std::string& m_aud) {
 void test_hw_demux_and_backends() {
     auto gen = [](const std::string& cmd) { CHECK(std::system(cmd.c_str()) == 0); };
     const std::string m_h265 = g_tmp + "/hw_h265.mp4", m_vp9 = g_tmp + "/hw_vp9.webm", m_aud = g_tmp + "/hw_aud.mp4";
-    gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=15 -c:v libx265 -pix_fmt yuv420p " + m_h265 + " -loglevel error");
+    gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=15 -c:v libx265 -x265-params log-level=error -pix_fmt yuv420p " + m_h265 + " -loglevel error");
     gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.3:size=128x96:rate=10 -c:v libvpx-vp9 -pix_fmt yuv420p " + m_vp9 + " -loglevel error");
     gen("ffmpeg -y -f lavfi -i sine=frequency=440:duration=0.3 -c:a aac " + m_aud + " -loglevel error");
     bool ln = false; std::string fe;
