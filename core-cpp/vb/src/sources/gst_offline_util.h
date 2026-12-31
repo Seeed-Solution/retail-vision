@@ -25,7 +25,8 @@ struct PadState {
 struct PadCallbackGuard {
     std::shared_ptr<PadState> st; bool entered = false;
     explicit PadCallbackGuard(std::shared_ptr<PadState> s) : st(std::move(s)) {
-        if (!st) return; if (st->hook_before_enter) st->hook_before_enter();
+        if (!st) return;
+        if (st->hook_before_enter) st->hook_before_enter();
         std::lock_guard<std::mutex> lk(st->pad_mu); if (!st->closing) { ++st->active_callbacks; entered = true; }
     }
     ~PadCallbackGuard() { if (!entered) return; std::lock_guard<std::mutex> lk(st->pad_mu); if (--st->active_callbacks == 0) st->cv.notify_all(); }

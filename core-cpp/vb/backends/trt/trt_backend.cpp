@@ -56,13 +56,15 @@ bool parse_trt_config(const Json& j, TrtParsedCfg& out, std::string& err, bool c
         if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
             if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
             const double d = dvj->get<double>(); const float f = static_cast<float>(d);
-            if (!std::isfinite(d) || !std::isfinite(f) || !(f > 0.0f)) { err = "backend.input.divide must be finite positive float32"; return false; }
+            const double mp = (f > 0.0f) ? (255.0 / static_cast<double>(f)) : -1.0;
+            if (!std::isfinite(d) || !std::isfinite(f) || !(f > 0.0f) || !std::isfinite(mp) || mp > static_cast<double>(std::numeric_limits<float>::max())) { err = "backend.input.divide must be finite positive float32"; return false; }
             out.in.divide = f;
         }
     }
     if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null()) {
-        if (!mc->is_number_integer()) { err = "trt backend max_contexts must be integer"; return false; }
-        const int64_t v = mc->get<int64_t>(); if (v < 1 || v > 2) { err = "trt backend max_contexts must be 1..2"; return false; }
+        if (!mc->is_number_integer() || (mc->is_number_unsigned() && mc->get<uint64_t>() > 2)) { err = "trt backend max_contexts must be 1..2"; return false; }
+        const int64_t v = mc->is_number_unsigned() ? static_cast<int64_t>(mc->get<uint64_t>()) : mc->get<int64_t>();
+        if (v < 1 || v > 2) { err = "trt backend max_contexts must be 1..2"; return false; }
         out.max_contexts = static_cast<int>(v);
     }
     return true;

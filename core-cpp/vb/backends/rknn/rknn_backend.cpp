@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -240,21 +241,25 @@ bool parse_rknn_config(const Json& j, RknnParsedCfg& out, std::string& err, bool
         if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
             if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
             const double dv = dvj->get<double>(); const float fv = static_cast<float>(dv);
-            if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f)) { err = "backend.input.divide must be finite positive float32"; return false; }
+            const double mp = (fv > 0.0f) ? (255.0 / static_cast<double>(fv)) : -1.0;
+            if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f) || !std::isfinite(mp) || mp > static_cast<double>(std::numeric_limits<float>::max())) { err = "backend.input.divide must be finite positive float32"; return false; }
             out.in.divide = fv;
         }
     }
+    auto u_in = [](const Json& v, int64_t lo, int64_t hi, int64_t& o) {
+        if (!v.is_number_integer()) return false;
+        if (v.is_number_unsigned()) { uint64_t u = v.get<uint64_t>(); if (u > static_cast<uint64_t>(hi)) return false; o = static_cast<int64_t>(u); return o >= lo; }
+        o = v.get<int64_t>(); return o >= lo && o <= hi;
+    };
     if (auto cm = j.find("core_masks"); cm != j.end() && !cm->is_null()) {
         if (!cm->is_array() || cm->empty()) { err = "backend.core_masks must be a non-empty array"; return false; }
         for (const auto& m : *cm) {
-            if (!m.is_number_unsigned() && !m.is_number_integer()) { err = "backend.core_masks entries must be integers"; return false; }
-            const int64_t v = m.get<int64_t>(); if (v <= 0 || v > 0xffff) { err = "backend.core_masks entries must be rknn_core_mask bits"; return false; }
+            int64_t v = 0; if (!u_in(m, 1, 0xffff, v)) { err = "backend.core_masks entries must be rknn_core_mask bits"; return false; }
             out.core_masks.push_back(static_cast<uint32_t>(v));
         }
     }
     if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null()) {
-        if (!mc->is_number_integer()) { err = "backend.max_contexts must be integer"; return false; }
-        const int64_t v = mc->get<int64_t>(); if (v <= 0 || v > 64) { err = "backend.max_contexts must be in 1..64"; return false; }
+        int64_t v = 0; if (!u_in(*mc, 1, 64, v)) { err = "backend.max_contexts must be in 1..64"; return false; }
         out.max_contexts = static_cast<int>(v);
     }
     return true;

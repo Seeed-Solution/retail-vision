@@ -24,6 +24,7 @@
 // while the box and keypoint planes decoded to garbage, which is what the
 // M2.3 parity run measured.
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -223,27 +224,23 @@ bool parse_hailo_config(const Json& j, HailoParsedCfg& out, std::string& err, bo
             out.decoder_json = dj->dump(); if (check_dec && !make_decoder(out.decoder_json, err)) return false;
         }
     }
+    auto i_in = [](const Json& v, int64_t lo, int64_t hi, int& o) {
+        if (!v.is_number_integer()) return false;
+        if (v.is_number_unsigned()) { uint64_t u = v.get<uint64_t>(); if (u > static_cast<uint64_t>(hi)) return false; o = static_cast<int>(u); return o >= lo; }
+        int64_t s = v.get<int64_t>(); if (s < lo || s > hi) return false; o = static_cast<int>(s); return true;
+    };
     if (auto bj = j.find("batch"); bj != j.end() && !bj->is_null()) {
         if (!bj->is_object()) { err = "backend.batch must be object"; return false; }
         if (auto mj = bj->find("mode"); mj != bj->end() && !mj->is_null()) {
             if (!mj->is_string()) { err = "backend.batch.mode must be string"; return false; }
             try { out.batch = parseBatchMode(mj->get<std::string>()); } catch (const std::exception& e) { err = std::string("backend.batch.mode: ") + e.what(); return false; }
         }
-        if (auto sj = bj->find("streams"); sj != bj->end() && !sj->is_null()) {
-            if (!sj->is_number_integer() || sj->get<int64_t>() < 1 || sj->get<int64_t>() > 64) { err = "backend.batch.streams must be in 1..64"; return false; }
-            out.streams = static_cast<int>(sj->get<int64_t>());
-        }
-        if (auto wj = bj->find("wait_ms"); wj != bj->end() && !wj->is_null()) {
-            if (!wj->is_number_integer() || wj->get<int64_t>() < 0 || wj->get<int64_t>() > 1000) { err = "backend.batch.wait_ms must be in 0..1000"; return false; }
-            out.batch_wait_ms = static_cast<int>(wj->get<int64_t>());
-        }
+        if (auto sj = bj->find("streams"); sj != bj->end() && !sj->is_null() && !i_in(*sj, 1, 64, out.streams)) { err = "backend.batch.streams must be in 1..64"; return false; }
+        if (auto wj = bj->find("wait_ms"); wj != bj->end() && !wj->is_null() && !i_in(*wj, 0, 1000, out.batch_wait_ms)) { err = "backend.batch.wait_ms must be in 0..1000"; return false; }
     }
     if (auto rj = j.find("rtsp"); rj != j.end() && !rj->is_null()) {
         if (!rj->is_object()) { err = "backend.rtsp must be object"; return false; }
-        if (auto lj = rj->find("latency_ms"); lj != rj->end() && !lj->is_null()) {
-            if (!lj->is_number_integer() || lj->get<int64_t>() < 0) { err = "backend.rtsp.latency_ms must be >= 0"; return false; }
-            out.rtsp.latency_ms = static_cast<int>(lj->get<int64_t>());
-        }
+        if (auto lj = rj->find("latency_ms"); lj != rj->end() && !lj->is_null() && !i_in(*lj, 0, INT_MAX, out.rtsp.latency_ms)) { err = "backend.rtsp.latency_ms must be >= 0"; return false; }
         if (auto drj = rj->find("drop_on_latency"); drj != rj->end() && !drj->is_null()) {
             if (!drj->is_boolean()) { err = "backend.rtsp.drop_on_latency must be boolean"; return false; }
             out.rtsp.drop_on_latency = drj->get<bool>();
@@ -254,10 +251,7 @@ bool parse_hailo_config(const Json& j, HailoParsedCfg& out, std::string& err, bo
         }
     }
     try { out.rtsp.validate(); } catch (const std::exception& e) { err = std::string("backend.rtsp: ") + e.what(); return false; }
-    if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null()) {
-        if (!mc->is_number_integer() || mc->get<int64_t>() < 1 || mc->get<int64_t>() > 64) { err = "backend.max_contexts must be in 1..64"; return false; }
-        out.max_contexts = static_cast<int>(mc->get<int64_t>());
-    }
+    if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null() && !i_in(*mc, 1, 64, out.max_contexts)) { err = "backend.max_contexts must be in 1..64"; return false; }
     return true;
 }
 
