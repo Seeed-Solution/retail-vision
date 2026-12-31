@@ -10,7 +10,7 @@ snapshots. Behaviour knobs come from the environment:
 - ``FAKE_FPS``: frame emission rate per stream (default 20).
 - ``FAKE_STATS=1``: emit one stats record per second.
 - ``FAKE_VERSION``: override the hello ``runtime_version`` (default
-  ``0.1.0-fake``); a major/minor mismatch with ``vision_base`` makes
+  ``0.2.0-fake``); a major/minor mismatch with ``vision_base`` makes
   ``RuntimeClient.start`` raise ``RuntimeError_`` (§6.14, M1.26).
 - ``FAKE_CAPS_JSON``: JSON object merged into hello ``caps`` (or
   ``FAKE_CAPS_FILE`` pointing to a JSON file read on each startup, for
@@ -70,7 +70,7 @@ def send_hello() -> None:
         caps = json.loads(caps_raw)
     send_control({"op": "hello",
                   "runtime_version": os.environ.get("FAKE_VERSION",
-                                                    "0.1.0-fake"),
+                                                    "0.2.0-fake"),
                   "abi": 1,
                   "backend": "fake", "caps": caps,
                   "model_hw": [320, 320], "model_sha256": "0" * 64,

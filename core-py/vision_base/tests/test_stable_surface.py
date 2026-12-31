@@ -306,9 +306,9 @@ def test_abi_member_removal_fails():
 # ------------------------------------------------------- runtime versioning
 
 def test_version_check_allows_patch_differences():
-    check_runtime_version("0.1.0")          # exact
-    check_runtime_version(__version__)      # self
-    check_runtime_version("0.1.99-tls")     # same major.minor, patch
+    maj, minor, _ = (int(x) for x in __version__.split(".")[:3])
+    check_runtime_version(__version__)                 # exact / self
+    check_runtime_version(f"{maj}.{minor}.99-tls")     # same major.minor, patch
 
 
 @pytest.mark.parametrize("bad", [f"0.2.0", f"1.1.0", f"99.9.0"])
@@ -333,7 +333,7 @@ def test_mismatched_fake_hello_raises_runtime_error(monkeypatch):
 def test_matching_fake_hello_still_works():
     client = make_client()
     hello = client.start(5.0)
-    assert hello.runtime_version == "0.1.0-fake"   # same major.minor
+    assert hello.runtime_version == f"{__version__}-fake"   # same major.minor
     client.stop()
 
 
