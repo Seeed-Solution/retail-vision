@@ -12,6 +12,10 @@ snapshots. Behaviour knobs come from the environment:
 - ``FAKE_VERSION``: override the hello ``runtime_version`` (default
   ``0.1.0-fake``); a major/minor mismatch with ``vision_base`` makes
   ``RuntimeClient.start`` raise ``RuntimeError_`` (§6.14, M1.26).
+- ``FAKE_CAPS_JSON``: JSON object merged into hello ``caps`` (or
+  ``FAKE_CAPS_FILE`` pointing to a JSON file read on each startup, for
+  cross-restart capability tests).
+- ``FAKE_ADD_LOG``: append every received ``add`` stream JSON line to this file.
 - ``FAKE_REJECT_STREAM=<id>``: answer ``ok:false`` to ``add`` for that
   stream_id (optionally only while ``FAKE_REJECT_FILE`` exists), used to
   exercise add rollback and replay isolation.
@@ -53,13 +57,22 @@ def send_control(obj: dict) -> None:
 
 
 def send_hello() -> None:
+    caps = {"max_contexts": 2, "max_batch": 1, "keypoints": 0,
+            "exclusive_device": False}
+    caps_file = os.environ.get("FAKE_CAPS_FILE", "")
+    caps_raw = ""
+    if caps_file and os.path.exists(caps_file):
+        with open(caps_file, "r", encoding="utf-8") as fh:
+            caps_raw = fh.read().strip()
+    elif os.environ.get("FAKE_CAPS_JSON"):
+        caps_raw = os.environ["FAKE_CAPS_JSON"]
+    if caps_raw:
+        caps = json.loads(caps_raw)
     send_control({"op": "hello",
                   "runtime_version": os.environ.get("FAKE_VERSION",
                                                     "0.1.0-fake"),
                   "abi": 1,
-                  "backend": "fake", "caps": {"max_contexts": 2, "max_batch": 1,
-                                              "keypoints": 0,
-                                              "exclusive_device": False},
+                  "backend": "fake", "caps": caps,
                   "model_hw": [320, 320], "model_sha256": "0" * 64,
                   "attr_names": [], "stage2_ready": False, "pid": os.getpid()})
 
@@ -131,6 +144,10 @@ def handle_line(line: bytes) -> None:
     op = msg.get("op")
     req = msg.get("req", "")
     if op == "add":
+        add_log = os.environ.get("FAKE_ADD_LOG", "")
+        if add_log:
+            with open(add_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(msg["stream"]) + "\n")
         idx = int(msg["stream"]["index"])
         reject = os.environ.get("FAKE_REJECT_STREAM", "")
         marker = os.environ.get("FAKE_REJECT_FILE", "")

@@ -124,6 +124,53 @@ def test_add_stream_missing_fields():
     assert ack["ok"] is False and "stream_id" in ack["error"]
 
 
+@pytest.mark.parametrize("bad_url", [
+    "file:///app/samples/a.mp4",
+    "FILE:///app/samples/a.mp4",
+    "file:/tmp/a.mp4",
+    "fake://99",
+    "videotestsrc ! fakesink",
+    "rtsp://",
+    "rtsp:///path",
+    "rtsp://cam:0/s",
+    "rtsp://cam:65536/s",
+    "rtsp://cam:/s",
+    "rtsp://cam:abc/s",
+    "rtsp://cam:1:2/s",
+    "rtsp://[::1]:/s",
+    "rtsp://[::1]extra/s",
+    "rtsp://[::1]:0/s",
+    "rtsp://[::1]:99999/s",
+    "rtsp://[not-ipv6]/s",
+    "rtsp://999.1.1.1/s",
+    "rtsp://bad_host!/s",
+    "rtsp://cam/s with space",
+    "rtsp://cam/s\nnewline",
+    "rtsp://a@b@cam/s",
+    "rtsp:/no-double-slash",
+])
+def test_add_stream_rejects_non_network_and_malformed_urls(bad_url):
+    ops = Ops()
+    ack = handle(ops, cmd("r-bad", "add_stream",
+                          {"stream_id": "cam-02", "url": bad_url}))
+    assert ack["ok"] is False
+    assert ops.calls == []
+
+
+@pytest.mark.parametrize("good_url", [
+    "rtsp://cam.local:554/s1",
+    "rtsps://user:pass@192.168.1.10:8554/live",
+    "http://[::1]:8080/stream.mjpg",
+    "https://cam-01.example.com./video",
+])
+def test_add_stream_accepts_valid_network_urls(good_url):
+    ops = Ops()
+    ack = handle(ops, cmd("r-ok", "add_stream",
+                          {"stream_id": "cam-02", "url": good_url}))
+    assert ack["ok"] is True
+    assert len(ops.calls) == 1 and ops.calls[0][0] == "add_stream"
+
+
 def test_add_stream_duplicate_and_capacity():
     ops = Ops()  # starts with cam-01, max 2
     ack = handle(ops, cmd("r5", "add_stream", {"stream_id": "cam-01", "url": "rtsp://x"}))
@@ -269,3 +316,18 @@ def test_control_request_without_request_id_is_not_logged_verbatim(caplog):
         assert "rtsp://" not in text and "admin:" not in text
         # only the parameter *names* are logged, not the request body
         assert "params=['stream_id', 'url']" in text
+
+
+def test_remote_url_non_ascii_port_raises_command_error():
+    """W1-1c R1-n1: non-ASCII digits (e.g. superscript 2) must raise CommandError
+    uniformly across both host:port and [IPv6]:port authorities, never ValueError."""
+    from vision_base.control import _validate_remote_stream_url
+    for bad in ("rtsp://cam:²", "rtsp://[::1]:²", "rtsp://cam:0", "rtsp://[::1]:65536"):
+        with pytest.raises(CommandError):
+            _validate_remote_stream_url(bad)
+    ops = Ops()
+    ack = handle(ops, cmd("n1-port", "add_stream",
+                          {"stream_id": "cam-n1", "url": "rtsp://cam:²"}))
+    assert ack is not None and ack["ok"] is False
+    assert "port" in ack["error"]
+    assert ops.calls == []

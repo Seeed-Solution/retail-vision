@@ -8,7 +8,10 @@ find_package(CUDAToolkit REQUIRED)
 
 add_library(vb_trt OBJECT trt_backend.cpp trt_runner.cpp trt_stage2.cpp trt_source.cpp preprocess_cuda.cu
     ../rknn/model_sha256.cpp register.cpp)
-target_include_directories(vb_trt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TRT_INCLUDE_DIR}
+target_include_directories(vb_trt PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src
+    ${TRT_INCLUDE_DIR}
     $<TARGET_PROPERTY:vb_core,INTERFACE_INCLUDE_DIRECTORIES>)
 target_link_libraries(vb_trt PRIVATE ${TRT_LIBRARY} CUDA::cudart)
 target_compile_definitions(vb_trt PRIVATE
@@ -18,6 +21,7 @@ set_target_properties(vb_trt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(NOT VB_WITH_GST)
     message(FATAL_ERROR "vb: trt backend needs -DVB_WITH_GST=ON (NVDEC source)")
 endif()
+target_compile_definitions(vb_trt PRIVATE VB_WITH_GST=1)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GST_TRT REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)

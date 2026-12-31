@@ -18,6 +18,11 @@ bool LatestFrame::take(FrameBuf& out) {
     return true;
 }
 
+bool LatestFrame::empty() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !slot_.has_value();
+}
+
 uint64_t LatestFrame::dropped() const {
     std::lock_guard<std::mutex> lk(mu_);
     return dropped_;

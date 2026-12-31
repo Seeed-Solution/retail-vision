@@ -53,6 +53,7 @@ add_library(vb_rknn OBJECT
 target_include_directories(vb_rknn PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src
     ${_RKNN_API_INCLUDE_DIR})
 # Only vb_core's usage requirements, not the library itself (same reason as the
 # cpu backend: an OBJECT library forwards its link deps to every consumer).
@@ -63,6 +64,7 @@ target_compile_definitions(vb_rknn PRIVATE
 if(NOT VB_WITH_GST)
     message(FATAL_ERROR "vb: the rknn backend needs -DVB_WITH_GST=ON (MPP decode)")
 endif()
+target_compile_definitions(vb_rknn PRIVATE VB_WITH_GST=1)
 # GStreamer is PRIVATE here; vb_core already links it PUBLIC-ly for the generic
 # source, and the allocators module is only used by mpp_source.cpp.
 find_package(PkgConfig REQUIRED)

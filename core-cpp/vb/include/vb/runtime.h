@@ -37,6 +37,7 @@ class LatestFrame {
 public:
     void put(FrameBuf f);              // drops (releases) the old frame if present
     bool take(FrameBuf& out);
+    bool empty() const;                // non-consuming lock-protected query (W1-1c n2)
     uint64_t dropped() const;
 
 private:
