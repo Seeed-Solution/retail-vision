@@ -331,6 +331,16 @@ if(VB_TESTS)
     target_link_libraries(test_file_url PRIVATE vb_core)
     add_test(NAME file_url COMMAND test_file_url)
 
+    add_executable(test_demux_bridge tests/test_demux_bridge.cpp)
+    target_link_libraries(test_demux_bridge PRIVATE vb_core)
+    add_test(NAME demux_bridge COMMAND test_demux_bridge)
+
+    if(VB_WITH_GST)
+        add_executable(test_gst_demux_bridge tests/test_gst_demux_bridge.cpp)
+        target_link_libraries(test_gst_demux_bridge PRIVATE vb_core PkgConfig::GST)
+        add_test(NAME gst_demux_bridge COMMAND test_gst_demux_bridge)
+    endif()
+
     add_executable(test_decoder tests/test_decoder.cpp)
     target_link_libraries(test_decoder PRIVATE vb_core)
     add_test(NAME decoder COMMAND test_decoder
