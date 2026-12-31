@@ -9,11 +9,14 @@
 // the §6.12 dev-mode switch (VB_PRODUCTION unset), not on the stream config.
 #pragma once
 
+#include <cctype>
 #include <cstddef>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 
+#include "sources/file_url.h"
 #include "vb/backend.h"
 
 namespace vb {
@@ -58,11 +61,22 @@ inline SourceUrlKind classify_source_url(const std::string& url, std::string& er
         err = "empty url";
         return SourceUrlKind::Rejected;
     }
+    if (std::isspace(static_cast<unsigned char>(url.front())) ||
+        std::isspace(static_cast<unsigned char>(url.back()))) {
+        err = "url must not have leading or trailing whitespace";
+        return SourceUrlKind::Rejected;
+    }
     for (char c : url) {
         if (c < 0x20 || c == 0x7f) {
             err = "url contains control characters";
             return SourceUrlKind::Rejected;
         }
+    }
+    // Any ASCII case-insensitive "file:" prefix enters the controlled file
+    // policy branch immediately and can never fall back to DevPipeline.
+    if (is_file_uri_prefix(url)) {
+        if (!validate_controlled_file_url(url, err)) return SourceUrlKind::Rejected;
+        return SourceUrlKind::Uri;
     }
     // A uri is "scheme://..." with an RFC 3986 scheme in front. Anything else
     // (including a launch string that merely embeds a uri) is a pipeline head.
@@ -104,5 +118,11 @@ inline SourceUrlKind classify_source_url(const std::string& url, std::string& er
 // the pipeline cannot be built. The source is not started here: the caller
 // calls open(), which only reports success once the pipeline is running.
 std::unique_ptr<FrameSource> make_gst_source(const StreamSpec& s, std::string& err);
+
+// Test-only hooks for GstSource (swap barrier, B1 concurrent read/close
+// barriers, and M3 bus ERROR/EOS injection). Production code leaves these null.
+void set_gst_file_open_hook_for_test(std::function<void(const ValidatedFileSource&)> hook);
+void set_gst_read_hooks_for_test(std::function<void()> after_acquire_session,
+                                 std::function<void(void* pipeline)> after_acquire_elements);
 
 }  // namespace vb

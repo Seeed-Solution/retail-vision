@@ -1,8 +1,6 @@
 // Hailo frame source: fall's GStreamer pipeline as a §6.1 FrameSource
-// (spec BASE-1 §M2.3). Pipeline shape from fall main.cpp pipelinePrefix /
-// sharedPipeline (origin/main@eb72e1e); read loop modelled on the M1.9
-// generic source (try_pull_sample, EOS-vs-timeout disambiguation, row-wise
-// copy into a tightly packed RGB buffer).
+// (spec BASE-1 §M2.3) + W1-1c programmatic controlled file:// loop via
+// filesrc(/proc/self/fd/N) ! decodebin (no gst_parse_launch for file://).
 #include "hailo_source.h"
 
 #include <gst/app/gstappsink.h>
@@ -10,6 +8,7 @@
 #include <gst/video/video.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -20,6 +19,8 @@
 #include <utility>
 
 #include "runtime_config.h"
+#include "sources/demux_bridge_gst.h"
+#include "sources/file_url.h"
 #include "sources/gst_offline_util.h"
 #include "sources/gst_source.h"
 
@@ -27,18 +28,18 @@ namespace vb {
 namespace hailo_source {
 
 bool validate_source_url(const std::string& url, std::string& err) {
+    err.clear();
     if (url.rfind("test://", 0) == 0) return true;
+    if (is_file_uri_prefix(url)) {
+        return validate_controlled_file_url(url, err);
+    }
     const bool uri = url.rfind("rtsp://", 0) == 0 || url.rfind("rtsps://", 0) == 0 ||
-                     url.rfind("file://", 0) == 0 || url.rfind("http://", 0) == 0 ||
-                     url.rfind("https://", 0) == 0;
+                     url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
     if (!uri) {
-        err = "hailo source: url must start with rtsp://, rtsps://, file://, "
+        err = "hailo source: url must start with rtsp://, rtsps://, file:///, "
               "http(s):// or test://";
         return false;
     }
-    // Composed into a gst_parse_launch string: reject launch-syntax and
-    // whitespace characters. (fall composes the same string without this
-    // check; the base refuses instead of trusting the config source.)
     for (char c : url) {
         if (c == '!' || c == '"' || c == '\'' || c == '`' || c == ';' ||
             c == '\\' || c == '\n' || c == '\r' || c == ' ' || c == '\t') {
@@ -55,7 +56,7 @@ std::string pipeline_prefix(const std::string& url, const RtspSettings& rtsp) {
     if (url.rfind("test://", 0) == 0)
         q << "videotestsrc is-live=true pattern=ball ! video/x-raw,framerate=30/1 ";
     else if (url.rfind("file://", 0) == 0)
-        q << "uridecodebin uri=\"" << url << "\" ! videorate ! video/x-raw,framerate=15/1 ";
+        q << "uridecodebin uri=\"" << url << "\" ";
     else
         q << "rtspsrc location=\"" << url << "\" latency=" << rtsp.latency_ms
           << " protocols=tcp" << (rtsp.drop_on_latency ? " drop-on-latency=true" : "")
@@ -73,85 +74,100 @@ double now_ms_epoch() {
     return duration<double, std::milli>(system_clock::now().time_since_epoch()).count();
 }
 
-double now_s() {
-    using namespace std::chrono;
-    return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+struct HailoPadClosure {
+    std::shared_ptr<DemuxBridgeCore> bridge;
+};
+
+void destroy_hailo_pad_closure(gpointer data, GClosure* /*closure*/) {
+    delete static_cast<HailoPadClosure*>(data);
+}
+
+void on_hailo_decode_pad_added(GstElement* /*decode*/, GstPad* pad, gpointer user_data) {
+    auto* cl = static_cast<HailoPadClosure*>(user_data);
+    if (!cl || !cl->bridge) return;
+    DemuxBridgeCore::PadEntryGuard guard(*cl->bridge);
+    if (!guard.enter()) return;
+
+    GstCaps* caps = gst_pad_get_current_caps(pad);
+    if (!caps) caps = gst_pad_query_caps(pad, nullptr);
+    bool video = false;
+    if (caps && !gst_caps_is_empty(caps) && !gst_caps_is_any(caps) &&
+        gst_caps_get_size(caps) > 0) {
+        const char* name = gst_structure_get_name(gst_caps_get_structure(caps, 0));
+        video = name != nullptr && g_str_has_prefix(name, "video/");
+    }
+    if (caps) gst_caps_unref(caps);
+    if (!video) return;
+
+    GstElement* target = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(cl->bridge->mu);
+        if (cl->bridge->closing || !cl->bridge->decoder_ptr) return;
+        target = GST_ELEMENT(gst_object_ref(GST_OBJECT(cl->bridge->decoder_ptr)));
+    }
+    GstPad* sinkpad = gst_element_get_static_pad(target, "sink");
+    if (sinkpad) {
+        if (!gst_pad_is_linked(sinkpad)) gst_pad_link(pad, sinkpad);
+        gst_object_unref(sinkpad);
+    }
+    gst_object_unref(target);
 }
 
 class HailoSource : public FrameSource {
 public:
     HailoSource(StreamSpec spec, hailo_source::RtspSettings rtsp)
-        : spec_(std::move(spec)), rtsp_(std::move(rtsp)) {}
-    ~HailoSource() override { close(); }
+        : spec_(std::move(spec)),
+          rtsp_(std::move(rtsp)),
+          is_file_(is_file_uri_prefix(spec_.url)),
+          ctl_(&shutdown_requested_) {}
+    ~HailoSource() override { shutdown(); }
 
-    // Validate URL/settings and construct the GStreamer pipeline without
-    // transitioning to PLAYING; Runtime::add_stream_locked manages open()
-    // under active_source and open_timeout_s (M2).
     bool preflight(std::string& err) {
-        std::lock_guard<std::mutex> lk(mu_);
-        return build_locked(err);
-    }
-
-    bool open(std::string& err) override {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (playing_) return true;
-        if (!pipeline_ && !build_locked(err)) return false;
-        if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) ==
-            GST_STATE_CHANGE_FAILURE) {
-            err = "hailo source: pipeline failed to start";
-            close_locked();
+        if (!hailo_source::validate_source_url(spec_.url, err)) return false;
+        try {
+            hailo_source::RtspSettings probe = rtsp_;
+            probe.validate();
+        } catch (const std::exception& e) {
+            err = std::string("hailo source: ") + e.what();
             return false;
         }
-        playing_ = true;
-        next_seq_ = 0;
-        eos_ = false;
         return true;
     }
 
+    bool open(std::string& err) override {
+        return open_until(steady_now_s() + kGstOpenTimeoutS, err, nullptr);
+    }
+
+    bool open_until(double deadline_mono_s, std::string& err,
+                    bool* non_retryable = nullptr) override {
+        auto build_fn = [&](std::string& berr, bool* bnr) -> std::shared_ptr<DemuxGstSession> {
+            return is_file_ ? build_file_session(berr, bnr) : build_live_session(berr);
+        };
+        auto step_fn = [](const std::shared_ptr<DemuxGstSession>& s, int slice_ms,
+                          std::string& serr) {
+            return step_gst_session_start(s, slice_ms, serr);
+        };
+        auto td_fn = [](const std::shared_ptr<DemuxGstSession>& s) {
+            return teardown_gst_session(s);
+        };
+        return ctl_.open_until(deadline_mono_s, build_fn, step_fn, td_fn, err, non_retryable);
+    }
+
     int read(FrameBuf& out, int timeout_ms) override {
+        auto sess = ctl_.acquire_for_read();
+        if (!sess) return kReadError;
         GstElement* sink = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!playing_ || !pipeline_ || !sink_) return -1;
-            // Hold a reference across the pull: close() may unref sink_ from
-            // another thread while we are blocked in try_pull_sample().
-            sink = GST_ELEMENT(gst_object_ref(sink_));
-        }
-        GstSample* sample = gst_app_sink_try_pull_sample(
-            GST_APP_SINK(sink), (timeout_ms > 0 ? timeout_ms : 1000) * GST_MSECOND);
+        GstElement* pipeline = nullptr;
+        const GstAcquireStatus as = sess->acquire_elements(sink, pipeline);
+        if (as == GstAcquireStatus::Eof) return kReadEof;
+        if (as != GstAcquireStatus::Ok) return kReadError;
+        const GstClockTime ns =
+            (timeout_ms == 0) ? 0
+                              : static_cast<GstClockTime>(timeout_ms > 0 ? timeout_ms : 1000) *
+                                    GST_MSECOND;
+        GstSample* sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), ns);
         if (!sample) {
-            // try_pull_sample returns NULL immediately once the appsink is EOS
-            // with its queue drained; ask the sink directly so stream end is
-            // reported the moment it is true (M1.9 review finding).
-            const bool sink_eos = gst_app_sink_is_eos(GST_APP_SINK(sink));
-            gst_object_unref(sink);
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!pipeline_) return -1;
-            if (eos_) return -1;
-            GstBus* bus = gst_element_get_bus(pipeline_);
-            int rc = sink_eos ? -1 : 0;
-            if (bus) {
-                GstMessage* msg;
-                while ((msg = gst_bus_pop(bus)) != nullptr) {
-                    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS ||
-                        GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
-                        if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
-                            GError* e = nullptr;
-                            gchar* dbg = nullptr;
-                            gst_message_parse_error(msg, &e, &dbg);
-                            std::fprintf(stderr, "hailo source: pipeline error: %s (%s)\n",
-                                         e ? e->message : "?", dbg ? dbg : "");
-                            if (e) g_error_free(e);
-                            g_free(dbg);
-                        }
-                        rc = -1;
-                        eos_ = true;
-                    }
-                    gst_message_unref(msg);
-                }
-                gst_object_unref(bus);
-            }
-            return rc;
+            return handle_gst_empty_sample(sess, sink, pipeline, is_file_, timeout_ms);
         }
 
         GstCaps* caps = gst_sample_get_caps(sample);
@@ -159,14 +175,16 @@ public:
         if (!caps || !gst_video_info_from_caps(&info, caps)) {
             gst_sample_unref(sample);
             gst_object_unref(sink);
-            return -1;
+            gst_object_unref(pipeline);
+            return kReadError;
         }
         GstBuffer* buf = gst_sample_get_buffer(sample);
         GstVideoFrame frame;
         if (!buf || !gst_video_frame_map(&frame, &info, buf, GST_MAP_READ)) {
             gst_sample_unref(sample);
             gst_object_unref(sink);
-            return -1;
+            gst_object_unref(pipeline);
+            return kReadError;
         }
         const int w = static_cast<int>(GST_VIDEO_INFO_WIDTH(&info));
         const int h = static_cast<int>(GST_VIDEO_INFO_HEIGHT(&info));
@@ -183,10 +201,9 @@ public:
             gst_video_frame_unmap(&frame);
             gst_sample_unref(sample);
             gst_object_unref(sink);
-            return -1;
+            gst_object_unref(pipeline);
+            return kReadError;
         }
-        // The model canvas is fixed by the caps (640x640 RGB); rows are still
-        // copied individually because videoconvert may pad the row stride.
         auto pixels = std::make_shared<std::vector<uint8_t>>(need);
         for (int y = 0; y < h; ++y) {
             std::memcpy(pixels->data() + static_cast<size_t>(y) * row,
@@ -194,56 +211,120 @@ public:
                             static_cast<size_t>(y) * static_cast<size_t>(src_stride),
                         row);
         }
+        const double now_mono = steady_now_s();
+        if (is_file_) {
+            record_file_frame_end(sess, now_mono, buf, &info);
+        }
         gst_video_frame_unmap(&frame);
         gst_sample_unref(sample);
         gst_object_unref(sink);
+        gst_object_unref(pipeline);
 
-        uint64_t seq;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            seq = next_seq_++;
-        }
         out.stream_index = 0;
-        out.seq = seq;
+        out.seq = next_seq_.fetch_add(1, std::memory_order_relaxed);
         out.wall_ms = now_ms_epoch();
-        out.t_mono_s = now_s();
+        out.t_mono_s = now_mono;
         out.w = w;
         out.h = h;
         out.stride = static_cast<int32_t>(row);
         out.fmt = PixFmt::RGB888;
         out.mem = Mem::Host;
         out.host = pixels->data();
+        out.full_host = out.host;
+        out.full_stride = out.stride;
         out.full_w = w;
         out.full_h = h;
         out.hold = pixels;
-        return 1;
+        return kReadFrame;
     }
 
     void close() override {
-        std::lock_guard<std::mutex> lk(mu_);
-        close_locked();
+        ctl_.close_impl(false, [](const std::shared_ptr<DemuxGstSession>& s) {
+            return teardown_gst_session(s);
+        });
+    }
+
+    void shutdown() override {
+        ctl_.close_impl(true, [](const std::shared_ptr<DemuxGstSession>& s) {
+            return teardown_gst_session(s);
+        });
     }
 
     const char* decode_path() const override {
-        // h265 pins the stateless V4L2 decoder + GL convert/scale (Pi 5 has
-        // HEVC hardware only); everything else decodes in software.
-        return rtsp_.codec == "h265" ? "hw" : "sw";
+        return (!is_file_ && rtsp_.codec == "h265") ? "hw" : "sw";
     }
 
 private:
-    bool build_locked(std::string& err) {
-        if (pipeline_) return true;
-        if (!hailo_source::validate_source_url(spec_.url, err)) return false;
-        try {
-            hailo_source::RtspSettings probe = rtsp_;  // validate() throws
-            probe.validate();
-        } catch (const std::exception& e) {
-            err = std::string("hailo source: ") + e.what();
-            return false;
+    std::shared_ptr<DemuxGstSession> build_file_session(std::string& err, bool* non_retryable) {
+        ValidatedFileSource vf;
+        if (!open_controlled_file(spec_.url, vf, err)) {
+            if (non_retryable) *non_retryable = true;
+            return nullptr;
         }
+        const char* factories[6] = {"filesrc", "decodebin", "videoconvert",
+                                    "videoscale", "capsfilter", "appsink"};
+        GstElement* els[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            els[i] = gst_element_factory_make(factories[i], nullptr);
+            if (!els[i]) {
+                err = std::string("hailo source: GStreamer element unavailable: ") + factories[i];
+                for (GstElement* e : els)
+                    if (e) gst_object_unref(e);
+                return nullptr;
+            }
+        }
+        GstElement* fsrc = els[0];
+        GstElement* decode = els[1];
+        GstElement* conv = els[2];
+        GstElement* scale = els[3];
+        GstElement* capsf = els[4];
+        GstElement* sink = els[5];
+
+        g_object_set(fsrc, "location", vf.proc_fd_path.c_str(), nullptr);
+        g_object_set(decode, "expose-all-streams", FALSE, nullptr);
+        GstCaps* caps = gst_caps_new_simple(
+            "video/x-raw", "format", G_TYPE_STRING, "RGB",
+            "width", G_TYPE_INT, 640, "height", G_TYPE_INT, 640, nullptr);
+        g_object_set(capsf, "caps", caps, nullptr);
+        gst_caps_unref(caps);
+        g_object_set(sink, "max-buffers", 2u, "drop", TRUE, "sync", TRUE,
+                     "max-lateness", static_cast<gint64>(-1), "emit-signals", FALSE, nullptr);
+
+        GstElement* pl = gst_pipeline_new("vb-hailo-file-source");
+        if (!pl) {
+            err = "hailo source: gst_pipeline_new failed";
+            for (GstElement* e : els) gst_object_unref(e);
+            return nullptr;
+        }
+        gst_bin_add_many(GST_BIN(pl), fsrc, decode, conv, scale, capsf, sink, nullptr);
+        if (!gst_element_link(fsrc, decode) || !gst_element_link(conv, scale) ||
+            !gst_element_link(scale, capsf) || !gst_element_link(capsf, sink)) {
+            err = "hailo source: failed to link controlled file pipeline";
+            gst_element_set_state(pl, GST_STATE_NULL);
+            gst_object_unref(pl);
+            return nullptr;
+        }
+
+        auto sess = std::make_shared<DemuxGstSession>();
+        sess->pipeline = pl;
+        sess->demux = GST_ELEMENT(gst_object_ref(decode));
+        sess->decoder = GST_ELEMENT(gst_object_ref(conv));
+        sess->sink = GST_ELEMENT(gst_object_ref(sink));
+        sess->file_fd = std::move(vf.read_fd);
+        {
+            std::lock_guard<std::mutex> lk(sess->bridge->mu);
+            sess->bridge->pipeline_ptr = pl;
+            sess->bridge->decoder_ptr = conv;
+        }
+        auto* cl = new HailoPadClosure{sess->bridge};
+        sess->pad_added_id = g_signal_connect_data(
+            decode, "pad-added", G_CALLBACK(on_hailo_decode_pad_added),
+            cl, destroy_hailo_pad_closure, static_cast<GConnectFlags>(0));
+        return sess;
+    }
+
+    std::shared_ptr<DemuxGstSession> build_live_session(std::string& err) {
         if (rtsp_.codec == "h265") {
-            // fall main.cpp: pin the GL backend for gldownload before the
-            // pipeline is created; do not overwrite caller-set values.
             ::setenv("GST_GL_PLATFORM", "egl", 0);
             ::setenv("GST_GL_WINDOW", "surfaceless", 0);
             ::setenv("GST_GL_API", "gles2", 0);
@@ -252,43 +333,32 @@ private:
                                  "! appsink name=sink max-buffers=2 drop=true "
                                  "sync=false emit-signals=true";
         GError* e = nullptr;
-        pipeline_ = gst_parse_launch(desc.c_str(), &e);
-        if (!pipeline_) {
+        GstElement* pl = gst_parse_launch(desc.c_str(), &e);
+        if (!pl) {
             err = std::string("hailo source: pipeline creation failed: ") +
                   (e ? e->message : "unknown error");
             if (e) g_error_free(e);
-            return false;
+            return nullptr;
         }
-        sink_ = gst_bin_get_by_name(GST_BIN(pipeline_), "sink");
-        if (!sink_) {
+        if (e) g_error_free(e);
+        GstElement* sink = gst_bin_get_by_name(GST_BIN(pl), "sink");
+        if (!sink) {
             err = "hailo source: appsink missing from the pipeline";
-            close_locked();
-            return false;
+            gst_element_set_state(pl, GST_STATE_NULL);
+            gst_object_unref(pl);
+            return nullptr;
         }
-        return true;
-    }
-
-    void close_locked() {
-        if (sink_) {
-            gst_object_unref(sink_);
-            sink_ = nullptr;
-        }
-        if (pipeline_) {
-            gst_element_set_state(pipeline_, GST_STATE_NULL);
-            gst_object_unref(pipeline_);
-            pipeline_ = nullptr;
-        }
-        playing_ = false;
+        auto sess = std::make_shared<DemuxGstSession>();
+        sess->pipeline = pl;
+        sess->sink = sink;
+        return sess;
     }
 
     StreamSpec spec_;
     hailo_source::RtspSettings rtsp_;
-    std::mutex mu_;
-    GstElement* pipeline_ = nullptr;
-    GstElement* sink_ = nullptr;
-    bool playing_ = false;
-    bool eos_ = false;
-    uint64_t next_seq_ = 0;
+    bool is_file_ = false;
+    SessionController<DemuxGstSession> ctl_;
+    std::atomic<uint64_t> next_seq_{0};
 };
 
 struct GstInit {
@@ -300,11 +370,9 @@ struct GstInit {
 std::unique_ptr<FrameSource> make_hailo_source(const StreamSpec& s,
                                                const hailo_source::RtspSettings& rtsp,
                                                std::string& err) {
-    static GstInit init;  // idempotent
+    static GstInit init;
     err.clear();
     auto src = std::make_unique<HailoSource>(s, rtsp);
-    // Preflight only: validate URL/settings and instantiate GStreamer elements
-    // without entering PLAYING; Runtime owns open() under deadline/cancel (M2).
     if (!src->preflight(err)) return nullptr;
     return src;
 }
