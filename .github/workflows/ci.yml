@@ -135,13 +135,14 @@ jobs:
 
       - name: Native build (TLS + C ABI + CPU + GST + JPEG) + ctest
         run: |
+          set -o pipefail
           cmake -S core-cpp/vb -B build/vb -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DVB_BACKENDS="cpu" -DVB_BUILD_C_API=ON -DVB_WITH_GST=ON \
             -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON -DVB_TESTS=ON \
             -DORT_ROOT=/opt/onnxruntime
           cmake --build build/vb -j"$(nproc)"
           ctest --test-dir build/vb -N > build/vb/ctest_list.txt
-          ctest --test-dir build/vb -V --output-junit build/vb/ctest.xml | tee build/vb/ctest.log
+          ctest --test-dir build/vb -V --output-junit "$PWD/build/vb/ctest.xml" | tee build/vb/ctest.log
           uv run python tools/check_zero_skip.py \
             --ctest-list build/vb/ctest_list.txt \
             --ctest-log build/vb/ctest.log \
