@@ -12,8 +12,7 @@ IMP_SCRIPT, PAR_SCRIPT = str(ROOT / "tools" / "vb_import_external.py"), str(ROOT
 
 
 def _write_jsonl(path: pathlib.Path, rows: list[dict[str, Any]]) -> pathlib.Path:
-    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    return path
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"); return path
 
 
 def _det(box: list[float], score: float = 0.9, class_id: int = 0) -> dict[str, Any]:
@@ -21,23 +20,17 @@ def _det(box: list[float], score: float = 0.9, class_id: int = 0) -> dict[str, A
 
 
 def _make_offline(
-    path: pathlib.Path, frames: list[dict[str, Any]], *,
-    stream_id: str = "stream0", stream_epoch: int = 0, src_w: int = 1000, src_h: int = 1000,
-    completeness: str = "manifest_verified", pts_source: str = "media_pts",
-    eof_reason: str = "eof", eof_total: int | None = None, include_eof: bool = True,
-    after_eof: list[dict[str, Any]] | None = None,
+    path: pathlib.Path, frames: list[dict[str, Any]], *, stream_id: str = "stream0", stream_epoch: int = 0,
+    src_w: int = 1000, src_h: int = 1000, completeness: str = "manifest_verified", pts_source: str = "media_pts",
+    eof_reason: str = "eof", eof_total: int | None = None, include_eof: bool = True, after_eof: list[dict[str, Any]] | None = None,
 ) -> pathlib.Path:
-    rows = [{
-        "schema": "vb.offline-frame/1", "stream_id": fr.get("stream_id", stream_id), "stream_epoch": fr.get("stream_epoch", stream_epoch),
-        "presentation_index": fr["presentation_index"], "media_pts_ns": fr.get("media_pts_ns"),
-        "src_w": fr.get("src_w", src_w), "src_h": fr.get("src_h", src_h), "coord_space": "source_norm_xyxy",
-        "preprocess": {"pts_source": fr.get("pts_source", pts_source)}, "detections": fr.get("detections", []),
-    } for fr in frames]
+    rows = [{"schema": "vb.offline-frame/1", "stream_id": fr.get("stream_id", stream_id), "stream_epoch": fr.get("stream_epoch", stream_epoch),
+             "presentation_index": fr["presentation_index"], "media_pts_ns": fr.get("media_pts_ns"), "src_w": fr.get("src_w", src_w), "src_h": fr.get("src_h", src_h),
+             "coord_space": "source_norm_xyxy", "preprocess": {"pts_source": fr.get("pts_source", pts_source)}, "detections": fr.get("detections", [])} for fr in frames]
     if include_eof:
         rows.append({"schema": "vb.offline-eof/1", "stream_id": stream_id, "stream_epoch": stream_epoch, "eof_reason": eof_reason,
                      "total_frames": len(frames) if eof_total is None else eof_total, "frame_completeness": completeness, "preprocess": {"pts_source": pts_source}})
-    if after_eof:
-        rows.extend(after_eof)
+    if after_eof: rows.extend(after_eof)
     return _write_jsonl(path, rows)
 
 
@@ -86,59 +79,35 @@ def test_head_trim_diagnostic_switches_and_quality_gate_priority(tmp_path: pathl
 
 
 def test_optimal_dp_tiebreak_duplicates_and_size_boundary():
-    # Canonical counterexample vs greedy-min-Δ: [0, 5] vs [4, 6] with tol=4 -> [(0,0), (1,1)]
-    assert par.pair_pts_sequences([0, 5], [4, 6], tol_ns=4)[0] == [(0, 0), (1, 1)]
-    # Lexicographical tie-break when skipping R[0]: [0, 10] vs [9, 11], tol=2 -> (1, 0) beats (1, 1)
-    assert par.pair_pts_sequences([0, 10], [9, 11], tol_ns=2)[0] == [(1, 0)]
-    # Duplicate PTS: tol > 0 rejected (exit 2); tol == 0 rank pairs within group; fail flags unauthorized
-    with pytest.raises(par.ParityValidationError, match="duplicate PTS"):
-        par.pair_pts_sequences([0, 100, 100], [0, 100, 100], tol_ns=1, duplicate_pts_mode="rank")
+    assert par.pair_pts_sequences([0, 5], [4, 6], tol_ns=4)[0] == [(0, 0), (1, 1)] and par.pair_pts_sequences([0, 10], [9, 11], tol_ns=2)[0] == [(1, 0)]
+    with pytest.raises(par.ParityValidationError, match="duplicate PTS"): par.pair_pts_sequences([0, 100, 100], [0, 100, 100], tol_ns=1, duplicate_pts_mode="rank")
     assert par.pair_pts_sequences([0, 100, 100, 200], [0, 100, 200], tol_ns=0, duplicate_pts_mode="rank") == ([(0, 0), (1, 1), (3, 2)], True, False)
     assert par.pair_pts_sequences([0, 100, 100], [0, 100, 100], tol_ns=0, duplicate_pts_mode="fail")[2] is True
-    # Incremental component size boundary: 1000x1000 allowed, 1001x1000 rejected
-    seq1000 = list(range(0, 10_000, 10))
-    assert len(par.pair_pts_sequences(seq1000, seq1000, tol_ns=10)[0]) == 1000
-    with pytest.raises(par.ParityValidationError, match="exceeds limit"):
-        par.pair_pts_sequences(list(range(0, 10_010, 10)), seq1000, tol_ns=10)
+    seq1000 = list(range(0, 10_000, 10)); assert len(par.pair_pts_sequences(seq1000, seq1000, tol_ns=10)[0]) == 1000
+    with pytest.raises(par.ParityValidationError, match="exceeds limit"): par.pair_pts_sequences(list(range(0, 10_010, 10)), seq1000, tol_ns=10)
 
 
 def test_cross_class_zero_null_gate_count_percentiles_topk_and_ffmpeg_cmd(tmp_path: pathlib.Path, monkeypatch):
-    # Cross-class all-wrong -> class_agreement_rate=0.0, IoU=None, null gate fails unless --allow-empty-gate
     r0 = _make_offline(tmp_path / "r0.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5], 0.9, 0)]}])
     g0 = _make_offline(tmp_path / "g0.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5], 0.9, 1)]}])
     assert _run(PAR_SCRIPT, "--ref", str(r0), "--got", str(g0), "--gate-iou-p10", "0.5", "--json-out", str(tmp_path / "cc.json")).returncode == 1
     cc = json.loads((tmp_path / "cc.json").read_text(encoding="utf-8"))
-    assert cc["metrics"]["class_agreement_rate"] == pytest.approx(0.0) and cc["metrics"]["iou"]["p10"] is None
-    assert _run(PAR_SCRIPT, "--ref", str(r0), "--got", str(g0), "--gate-iou-p10", "0.5", "--allow-empty-gate").returncode == 0
-
-    # Linear-interpolation percentiles + Top-K ordering + Markdown + skipped render
-    rf = _make_offline(tmp_path / "rf.jsonl", [
-        {"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]},
-        {"presentation_index": 1, "media_pts_ns": 10, "detections": [_det([0.0, 0.0, 0.4, 0.4])]},
-        {"presentation_index": 2, "media_pts_ns": 20, "detections": [_det([0.1, 0.1, 0.3, 0.3])]},
-        {"presentation_index": 3, "media_pts_ns": 30}, {"presentation_index": 4, "media_pts_ns": 40},
-    ])
-    gf = _make_offline(tmp_path / "gf.jsonl", [
-        {"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]},
-        {"presentation_index": 1, "media_pts_ns": 10, "detections": [_det([0.1, 0.0, 0.5, 0.4])]},
-        {"presentation_index": 2, "media_pts_ns": 20}, {"presentation_index": 3, "media_pts_ns": 30},
-        {"presentation_index": 4, "media_pts_ns": 40, "detections": [_det([0.1, 0.1, 0.2, 0.2]), _det([0.3, 0.3, 0.4, 0.4]), _det([0.5, 0.5, 0.6, 0.6]), _det([0.7, 0.7, 0.8, 0.8])]},
-    ])
+    assert cc["metrics"]["class_agreement_rate"] == pytest.approx(0.0) and cc["metrics"]["iou"]["p10"] is None and _run(PAR_SCRIPT, "--ref", str(r0), "--got", str(g0), "--gate-iou-p10", "0.5", "--allow-empty-gate").returncode == 0
+    rf = _make_offline(tmp_path / "rf.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}, {"presentation_index": 1, "media_pts_ns": 10, "detections": [_det([0.0, 0.0, 0.4, 0.4])]}, {"presentation_index": 2, "media_pts_ns": 20, "detections": [_det([0.1, 0.1, 0.3, 0.3])]}, {"presentation_index": 3, "media_pts_ns": 30}, {"presentation_index": 4, "media_pts_ns": 40}])
+    gf = _make_offline(tmp_path / "gf.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}, {"presentation_index": 1, "media_pts_ns": 10, "detections": [_det([0.1, 0.0, 0.5, 0.4])]}, {"presentation_index": 2, "media_pts_ns": 20}, {"presentation_index": 3, "media_pts_ns": 30}, {"presentation_index": 4, "media_pts_ns": 40, "detections": [_det([0.1, 0.1, 0.2, 0.2]), _det([0.3, 0.3, 0.4, 0.4]), _det([0.5, 0.5, 0.6, 0.6]), _det([0.7, 0.7, 0.8, 0.8])]}])
     out_j, out_md = tmp_path / "m.json", tmp_path / "m.md"
     assert _run(PAR_SCRIPT, "--ref", str(rf), "--got", str(gf), "--top-k", "5", "--render-diff-dir", str(tmp_path / "diffs"), "--json-out", str(out_j), "--md-out", str(out_md)).returncode == 0
     rep = json.loads(out_j.read_text(encoding="utf-8"))
     assert rep["metrics"]["abs_count_diff"]["p95"] == pytest.approx(3.4) and rep["metrics"]["signed_count_diff"]["min"] == -1 and rep["metrics"]["signed_count_diff"]["max"] == 4
     assert [row["ref_presentation_index"] for row in rep["top_k_frames"][:3]] == [4, 2, 1] and rep["diff_render"]["status"] == "skipped" and "# VB Offline Parity Report" in out_md.read_text(encoding="utf-8")
-    # Bug 4 & R8: Verify -nostdin, -copyts < -i < -ss, image2pipe/pipe:1 (no output path to ffmpeg), timeout=30, stale preserved on failure
     vid = tmp_path / "v.mp4"; vid.write_bytes(b"fake"); rd_dir = tmp_path / "rd"; rd_dir.mkdir()
     stale = rd_dir / "diff_ref0_got0.png"; stale.write_bytes(b"stale"); captured: list[tuple[list[str], int | None]] = []
-    monkeypatch.setattr(par.shutil, "which", lambda _: "/usr/bin/ffmpeg")
-    monkeypatch.setattr(par.importlib, "import_module", lambda _: object())
+    monkeypatch.setattr(par.shutil, "which", lambda _: "/usr/bin/ffmpeg"); monkeypatch.setattr(par.importlib, "import_module", lambda _: object())
     monkeypatch.setattr(par.subprocess, "run", lambda cmd, **kw: (captured.append((cmd, kw.get("timeout"))), subprocess.CompletedProcess(cmd, 1, b"", b""))[1])
     st = par.load_offline_stream(r0, "ref")
     par._render_diff_images(video_path=vid, render_dir=rd_dir, top_k_frames=[{"ref_presentation_index": 0, "got_presentation_index": 0}], ref=st, got=st, pair_by="pts", pts_origin="absolute")
     assert captured and captured[0][1] == 30 and stale.read_bytes() == b"stale"
-    cmd0 = captured[0][0]; assert "-nostdin" in cmd0 and cmd0.index("-copyts") < cmd0.index("-i") < cmd0.index("-ss") and cmd0[-4:] == ["-f", "image2pipe", "-vcodec", "png", "pipe:1"][-4:] and str(stale) not in cmd0
+    cmd0 = captured[0][0]; assert "-nostdin" in cmd0 and cmd0.index("-copyts") < cmd0.index("-i") < cmd0.index("-ss") and cmd0[-5:] == ["-f", "image2pipe", "-vcodec", "png", "pipe:1"] and str(stale) not in cmd0
 
 
 def test_structural_validation_multistream_epoch_nan_nullpts_and_pair_by_index(tmp_path: pathlib.Path):
@@ -394,3 +363,19 @@ def test_r8_real_ffmpeg_pipe_percent_d_dir_and_symlink(tmp_path: pathlib.Path, m
     rj3 = tmp_path / "j3.json"
     assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(tmp_path / "out_nopil%d"), "--json-out", str(rj3)]) == 0
     assert json.loads(rj3.read_text(encoding="utf-8"))["diff_render"]["status"] == "skipped" and ref_p.read_bytes() == orig_ref and (out1 / "diff_ref0_got0.png").read_bytes() == orig_ref
+    # R9-M1: duplicate media_pts_ns frames skipped (never sought via ambiguous timestamp), unique PTS frames still rendered
+    monkeypatch.setattr(par.importlib, "import_module", _pil_or_stub)
+    dup2 = _make_offline(tmp_path / "dup2.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}], src_w=32, src_h=32)
+    dup2_g = _make_offline(tmp_path / "dup2g.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 0}], src_w=32, src_h=32)
+    for tk, nm in (("2", "all2"), ("1", "only2nd")):
+        dd, dj = tmp_path / f"dup_{nm}", tmp_path / f"dup_{nm}.json"
+        assert par.main(["--ref", str(dup2), "--got", str(dup2_g), "--duplicate-pts", "rank", "--top-k", tk, "--video", str(vid), "--render-diff-dir", str(dd), "--json-out", str(dj)]) == 0
+        dr = json.loads(dj.read_text(encoding="utf-8"))
+        assert dr["diff_render"]["status"] == "skipped" and "duplicate" in dr["diff_render"]["reason"] and dr["diff_render"]["rendered"] == [] and all(r["diff_image"] is None for r in dr["top_k_frames"]) and not dd.exists()
+    mix3 = _make_offline(tmp_path / "mix3.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 0}, {"presentation_index": 2, "media_pts_ns": 1_000_000_000}], src_w=32, src_h=32)
+    md, mj = tmp_path / "mix_rd", tmp_path / "mix.json"
+    assert par.main(["--ref", str(mix3), "--got", str(mix3), "--duplicate-pts", "rank", "--video", str(vid), "--render-diff-dir", str(md), "--json-out", str(mj)]) == 0
+    mr = json.loads(mj.read_text(encoding="utf-8"))
+    assert mr["diff_render"]["status"] == "rendered" and "skipped 2 frame(s) with duplicate" in mr["diff_render"]["reason"] and len(mr["diff_render"]["rendered"]) == 1
+    assert (md / "diff_ref2_got2.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n") and not (md / "diff_ref0_got0.png").exists() and not (md / "diff_ref1_got1.png").exists()
+    assert [r["diff_image"] is not None for r in sorted(mr["top_k_frames"], key=lambda x: x["ref_presentation_index"])] == [False, False, True]

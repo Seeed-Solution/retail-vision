@@ -13,6 +13,7 @@ Pure Python stdlib only (optional lazy ffmpeg + PIL only when --render-diff-dir)
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import decimal
 from decimal import Decimal
@@ -815,9 +816,14 @@ def _render_diff_images(
         return {"status": "skipped", "reason": "PIL (Pillow) not installed", "rendered": []}
     if pair_by != "pts" or pts_origin != "absolute" or ref.pts_source != "media_pts" or got.pts_source != "media_pts":
         return {"status": "skipped", "reason": "original media_pts not verifiable in current mode", "rendered": []}
-    rendered: list[str] = []
+    ref_pts_c = Counter(f.media_pts_ns for f in ref.frames if f.media_pts_ns is not None)
+    got_pts_c = Counter(f.media_pts_ns for f in got.frames if f.media_pts_ns is not None)
+    rendered: list[str] = []; skipped_dup = 0
     for item, rf, gf, raw_png in planned:
         assert rf.media_pts_ns is not None
+        if ref_pts_c[rf.media_pts_ns] > 1 or (gf.media_pts_ns is not None and got_pts_c[gf.media_pts_ns] > 1):
+            skipped_dup += 1
+            continue
         out_png = exec_files[("diff_image", raw_png)]
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]
         try:
@@ -837,7 +843,11 @@ def _render_diff_images(
             continue
         _write_bytes_atomic(out_png, buf.getvalue())
         item["diff_image"] = str(out_png); rendered.append(str(out_png))
-    return {"status": "skipped", "reason": "ffmpeg failed to extract frames", "rendered": []} if (not rendered and top_k_frames) else {"status": "rendered", "reason": None, "rendered": rendered}
+    if not rendered and skipped_dup:
+        return {"status": "skipped", "reason": "duplicate media_pts_ns ambiguous for timestamp seek", "rendered": []}
+    if not rendered and top_k_frames:
+        return {"status": "skipped", "reason": "ffmpeg failed to extract frames", "rendered": []}
+    return {"status": "rendered", "reason": (f"skipped {skipped_dup} frame(s) with duplicate media_pts_ns" if skipped_dup else None), "rendered": rendered}
 
 
 def _compute_metrics(ref: OfflineStream, got: OfflineStream, pairs: list[tuple[int, int]], match_iou: float, top_k: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
