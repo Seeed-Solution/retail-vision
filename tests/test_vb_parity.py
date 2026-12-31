@@ -412,3 +412,38 @@ def test_codex_pr1b_m1_m2_m3_m4_m5_n1_n2_regressions(tmp_path: pathlib.Path):
     # N2: orphan --gt-class-map / --gt-frame-map without --gt -> exit 2
     assert _run(PAR_SCRIPT, "--ref", str(good), "--got", str(good), "--gt-class-map", str(cm_ok)).returncode == 2
     assert _run(PAR_SCRIPT, "--ref", str(good), "--got", str(good), "--gt-frame-map", str(fm_ok)).returncode == 2
+
+
+def test_r2_alias_key_conflicts_and_output_collision_guards(tmp_path: pathlib.Path):
+    import os
+    s_p = _make_offline(tmp_path / "s.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.0, 0.0, 1.0, 1.0])]}])
+    coco = tmp_path / "c.json"
+    coco.write_text('{"images":[{"id":10,"width":1000,"height":1000}],"annotations":[{"image_id":10,"category_id":7,"bbox":[0,0,1000,1000]}]}', encoding="utf-8")
+    cm = tmp_path / "cm.json"; cm.write_text('{"7":0}', encoding="utf-8")
+
+    # R2-M1: conflicting alias keys in --gt-frame-map (even with --diagnostic-exit-zero) -> exit 2 & no report
+    for bad_fm in ('{"frames":{"10":0},"images":{"10":1}}', '{"frames":{"10":0},"category_map":{"7":0},"categories":{"7":1}}', '{"frames":{"10":0},"category_map":null}'):
+        fmp = tmp_path / "bad_fm.json"; fmp.write_text(bad_fm, encoding="utf-8")
+        rep_out = tmp_path / "no_rep.json"
+        assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--gt", str(coco), "--gt-frame-map", str(fmp),
+                    "--gt-class-map", str(cm), "--diagnostic-exit-zero", "--json-out", str(rep_out)).returncode == 2
+        assert not rep_out.exists()
+    # Control: single alias key works
+    fm_single = tmp_path / "fm_img.json"; fm_single.write_text('{"images":{"10":0},"categories":{"7":0}}', encoding="utf-8")
+    assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--gt", str(coco), "--gt-frame-map", str(fm_single)).returncode == 0
+    # GT JSONL both box and bbox on same annotation -> exit 2
+    gt_both = _write_jsonl(tmp_path / "gt_both.jsonl", [{"presentation_index": 0, "annotations": [{"class_id": 0, "box": [0, 0, 1, 1], "bbox": [0, 0, 1, 1]}]}])
+    assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--gt", str(gt_both)).returncode == 2
+
+    # R2-M2: output vs input (same path, symlink, hardlink) and json-out == md-out -> exit 2, input preserved
+    t_p = tmp_path / "t.jsonl"
+    orig_bytes = s_p.read_bytes()
+    t_p.write_bytes(orig_bytes)
+    sym_p = tmp_path / "t_sym.jsonl"; sym_p.symlink_to(t_p)
+    hard_p = tmp_path / "t_hard.jsonl"; os.link(t_p, hard_p)
+    for out_cand in (t_p, sym_p, hard_p):
+        assert _run(PAR_SCRIPT, "--ref", str(t_p), "--got", str(s_p), "--json-out", str(out_cand)).returncode == 2
+        assert t_p.read_bytes() == orig_bytes
+    both_out = tmp_path / "same_rep.out"
+    assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--json-out", str(both_out), "--md-out", str(both_out)).returncode == 2
+    assert not both_out.exists()

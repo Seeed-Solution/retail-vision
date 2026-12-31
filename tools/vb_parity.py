@@ -19,10 +19,12 @@ from decimal import Decimal
 import importlib
 import json
 import math
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 MAX_INT64 = (1 << 63) - 1
@@ -486,9 +488,12 @@ def _parse_cat_map(raw: Any, ctx: str) -> dict[int, int]:
 
 def _load_gt_maps(frame_map_path: pathlib.Path, class_map_path: pathlib.Path | None) -> tuple[str, dict[int, Any], dict[int, int] | None]:
     obj = _loads_strict(_read_text(frame_map_path, "--gt-frame-map"), str(frame_map_path))
-    raw_frames = obj.get("frames", obj.get("image_id_to_frame", obj.get("images"))) if isinstance(obj, dict) else None
-    if not isinstance(raw_frames, dict) or not raw_frames:
-        raise ParityValidationError(f"{frame_map_path}: requires non-empty 'frames' mapping")
+    if not isinstance(obj, dict):
+        raise ParityValidationError(f"{frame_map_path}: must be a JSON object")
+    fkeys = [k for k in ("frames", "image_id_to_frame", "images") if k in obj]
+    if len(fkeys) != 1 or not isinstance(obj[fkeys[0]], dict) or not obj[fkeys[0]]:
+        raise ParityValidationError(f"{frame_map_path}: requires exactly one non-empty frames mapping")
+    raw_frames = obj[fkeys[0]]
     key_mode: str | None = None; img_to_key: dict[int, Any] = {}; seen: set[Any] = set()
     for raw_id, target in raw_frames.items():
         try:
@@ -503,8 +508,10 @@ def _load_gt_maps(frame_map_path: pathlib.Path, class_map_path: pathlib.Path | N
         if img_id in img_to_key or key in seen:
             raise ParityValidationError(f"{frame_map_path}: duplicate image_id or target key {key!r}")
         seen.add(key); img_to_key[img_id] = key
-    raw_in = obj.get("category_map", obj.get("categories"))
-    in_map = _parse_cat_map(raw_in, f"{frame_map_path}.category_map") if raw_in is not None else None
+    ckeys = [k for k in ("category_map", "categories") if k in obj]
+    if len(ckeys) > 1:
+        raise ParityValidationError(f"{frame_map_path}: conflicting category alias keys {ckeys}")
+    in_map = _parse_cat_map(obj[ckeys[0]], f"{frame_map_path}.{ckeys[0]}") if ckeys else None
     cli_map: dict[int, int] | None = None
     if class_map_path is not None:
         cli_map = _parse_cat_map(_loads_strict(_read_text(class_map_path, "--gt-class-map"), str(class_map_path)), str(class_map_path))
@@ -591,6 +598,8 @@ def load_gt(gt_path: pathlib.Path, frame_map_path: pathlib.Path | None, class_ma
             if not isinstance(b, dict):
                 raise ParityValidationError(f"{bctx} must be object")
             cid = _parse_int(b.get("class_id"), f"{bctx}.class_id", min_val=0)
+            if "box" in b and "bbox" in b:
+                raise ParityValidationError(f"{bctx}: cannot specify both 'box' and 'bbox'")
             rb = b.get("box", b.get("bbox"))
             if not isinstance(rb, list) or len(rb) != 4:
                 raise ParityValidationError(f"{bctx}.box must be 4-element list")
@@ -691,9 +700,47 @@ def evaluate_coco_map(stream: OfflineStream, gt_data: GtDataset) -> dict[str, An
     }
 
 
+def _collect_file_ids(paths: list[pathlib.Path]) -> tuple[set[pathlib.Path], set[tuple[int, int]]]:
+    resolved: set[pathlib.Path] = set(); inodes: set[tuple[int, int]] = set()
+    for p in paths:
+        resolved.add(p.resolve())
+        try:
+            st = p.stat(); inodes.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    return resolved, inodes
+
+
+def _guard_out_path(out_path: pathlib.Path, label: str, resolved: set[pathlib.Path], inodes: set[tuple[int, int]]) -> None:
+    if out_path.resolve() in resolved:
+        raise ParityValidationError(f"{label} collides with protected input/output path: {out_path}")
+    if out_path.exists():
+        st = out_path.stat()
+        if (st.st_dev, st.st_ino) in inodes:
+            raise ParityValidationError(f"{label} collides with protected inode: {out_path}")
+
+
+def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as tf:
+            tmp_path = pathlib.Path(tf.name)
+            tf.write(payload); tf.flush(); os.fsync(tf.fileno())
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _render_diff_images(
     *, video_path: pathlib.Path | None, render_dir: pathlib.Path | None, top_k_frames: list[dict[str, Any]],
     ref: OfflineStream, got: OfflineStream, pair_by: str, pts_origin: str,
+    protected: tuple[set[pathlib.Path], set[tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     if render_dir is None:
         return {"status": "disabled", "reason": None, "rendered": []}
@@ -714,6 +761,8 @@ def _render_diff_images(
         if rf.media_pts_ns is None:
             continue
         out_png = render_dir / f"diff_ref{rf.presentation_index}_got{gf.presentation_index}.png"
+        if protected is not None:
+            _guard_out_path(out_png, "diff_image", protected[0], protected[1])
         if out_png.exists():
             out_png.unlink()
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
@@ -815,6 +864,7 @@ def compare_streams(
     gate_max_count_diff: int | None = None, gate_class_agree: float | None = None,
     gate_score_mae: float | None = None, allow_empty_gate: bool = False, top_k: int = 10,
     gt_data: GtDataset | None = None, video_path: pathlib.Path | None = None, render_diff_dir: pathlib.Path | None = None,
+    protected_files: tuple[set[pathlib.Path], set[tuple[int, int]]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if pair_by not in ("pts", "index") or pts_origin not in ("absolute", "first") or duplicate_pts not in ("fail", "rank"):
         raise ParityValidationError("invalid pair_by/pts_origin/duplicate_pts")
@@ -879,7 +929,7 @@ def compare_streams(
             "delta_map50": (gm["map50"] - rm["map50"]) if (gm["map50"] is not None and rm["map50"] is not None) else None,
             "delta_map50_95": (gm["map50_95"] - rm["map50_95"]) if (gm["map50_95"] is not None and rm["map50_95"] is not None) else None,
         }
-    diff_render = _render_diff_images(video_path=video_path, render_dir=render_diff_dir, top_k_frames=top_k_frames, ref=ref, got=got, pair_by=pair_by, pts_origin=pts_origin)
+    diff_render = _render_diff_images(video_path=video_path, render_dir=render_diff_dir, top_k_frames=top_k_frames, ref=ref, got=got, pair_by=pair_by, pts_origin=pts_origin, protected=protected_files)
     exit_code = 1 if not q_pass else (0 if (a_pass or diagnostic_exit_zero) else 1)
     strict_verified = bool(q_pass and a_pass)
     smeta = lambda s: {"stream_id": s.stream_id, "stream_epoch": s.stream_epoch, "src_w": s.src_w, "src_h": s.src_h, "total_frames": len(s.frames), "frame_completeness": s.frame_completeness, "pts_source": s.pts_source}
@@ -952,6 +1002,13 @@ def main(argv: list[str] | None = None) -> int:
         ref = load_offline_stream(args.ref, "ref", args.stream_id, args.stream_epoch, allow_sparse=args.allow_sparse)
         got = load_offline_stream(args.got, "got", args.stream_id, args.stream_epoch, allow_sparse=args.allow_sparse)
         gt_data = load_gt(args.gt, args.gt_frame_map, args.gt_class_map, ref.src_w, ref.src_h) if args.gt is not None else None
+        in_paths = [p for p in (args.ref, args.got, args.gt, args.gt_frame_map, args.gt_class_map, args.video) if p is not None]
+        prot_res, prot_ino = _collect_file_ids(in_paths)
+        for lbl, out_p in (("--json-out", args.json_out), ("--md-out", args.md_out)):
+            if out_p is not None:
+                _guard_out_path(out_p, lbl, prot_res, prot_ino)
+                r2, i2 = _collect_file_ids([out_p])
+                prot_res |= r2; prot_ino |= i2
         exit_code, report = compare_streams(
             ref, got, pair_by=args.pair_by, pts_origin=eff_origin, pts_tol_ns=tol_ns, duplicate_pts=args.duplicate_pts,
             allow_origin_shift=args.allow_origin_shift, allow_sparse=args.allow_sparse,
@@ -959,14 +1016,12 @@ def main(argv: list[str] | None = None) -> int:
             match_iou=args.match_iou, gate_iou_p10=args.gate_iou_p10, gate_max_count_diff=args.gate_max_count_diff,
             gate_class_agree=args.gate_class_agree, gate_score_mae=args.gate_score_mae,
             allow_empty_gate=args.allow_empty_gate, top_k=args.top_k, gt_data=gt_data,
-            video_path=args.video, render_diff_dir=args.render_diff_dir,
+            video_path=args.video, render_diff_dir=args.render_diff_dir, protected_files=(prot_res, prot_ino),
         )
         if args.json_out is not None:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            _write_text_atomic(args.json_out, json.dumps(report, indent=2, allow_nan=False) + "\n")
         if args.md_out is not None:
-            args.md_out.parent.mkdir(parents=True, exist_ok=True)
-            args.md_out.write_text(format_markdown(report), encoding="utf-8")
+            _write_text_atomic(args.md_out, format_markdown(report))
     except (ParityValidationError, OSError, ValueError, OverflowError) as exc:
         print(f"vb_parity: error: {exc}", file=sys.stderr)
         return 2
