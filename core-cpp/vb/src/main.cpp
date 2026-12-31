@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "pool.h"
+#include "out/offline_export.h"
 #include "out/standalone.h"
 #include "vb/backend.h"
 #include "vb/json.h"
@@ -187,23 +188,23 @@ int main(int argc, char** argv) {
     const char* config_path = nullptr;
     const char* parity_dir = nullptr;
     const char* output = nullptr;
-    int ipc_fd = -1;
-    int frames = 50;
-    int frame_every = 0, status_every = -1;
-    bool standalone = false;
-    bool dev = false;  // §6.12 dev-mode raw tensor passthrough
+    const char* offline_export = nullptr;
+    double max_seconds = 0.0, open_timeout_s = 0.0;
+    bool has_max_s = false, has_open_s = false, has_version = false, has_live_opt = false;
+    int ipc_fd = -1, frames = 50, frame_every = 0, status_every = -1;
+    bool standalone = false, dev = false;  // §6.12 dev-mode raw tensor passthrough
+    auto parse_pos = [](const char* s, double& out) {
+        if (!s || !*s) return false;
+        char* end = nullptr; errno = 0; double v = std::strtod(s, &end);
+        return errno == 0 && end && *end == '\0' && std::isfinite(v) && v > 0.0 && v <= 31536000.0 && ((out = v), true);
+    };
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> const char* {
             return (i + 1 < argc) ? argv[++i] : "";
         };
         if (a == "--version") {
-#ifdef VB_WITH_TLS
-            std::printf("%s tls:on\n", vb::runtime_version());
-#else
-            std::printf("%s tls:off\n", vb::runtime_version());
-#endif
-            return 0;
+            has_version = true;
         } else if (a == "--listen") {
             listen_path = next();
         } else if (a == "--standalone") {
@@ -212,18 +213,24 @@ int main(int argc, char** argv) {
             dev = true;
         } else if (a == "--output") {
             output = next();
+        } else if (a == "--offline-export") {
+            offline_export = next();
+        } else if (a == "--max-seconds") {
+            has_max_s = true; if (!parse_pos(next(), max_seconds)) { std::fprintf(stderr, "invalid --max-seconds\n"); return 2; }
+        } else if (a == "--open-timeout-s") {
+            has_open_s = true; if (!parse_pos(next(), open_timeout_s)) { std::fprintf(stderr, "invalid --open-timeout-s\n"); return 2; }
         } else if (a == "--frame-every") {
-            frame_every = std::atoi(next());
+            has_live_opt = true; frame_every = std::atoi(next());
         } else if (a == "--status-every") {
-            status_every = std::atoi(next());
+            has_live_opt = true; status_every = std::atoi(next());
         } else if (a == "--config") {
             config_path = next();
         } else if (a == "--parity") {
             parity_dir = next();
         } else if (a == "--ipc-fd") {
-            ipc_fd = std::atoi(next());
+            has_live_opt = true; ipc_fd = std::atoi(next());
         } else if (a == "--frames") {
-            frames = std::atoi(next());
+            has_live_opt = true; frames = std::atoi(next());
         } else {
             std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
             return 2;
@@ -234,8 +241,26 @@ int main(int argc, char** argv) {
                      "usage: vb-runtime --ipc-fd N | --listen PATH --config PATH "
                      "[--parity DIR] [--frames N] [--dev] [--version]\n"
                      "       vb-runtime --standalone --config PATH "
-                     "--output jsonl|mqtt [--frame-every N] [--status-every S] [--dev]\n");
+                     "--output jsonl|mqtt [--frame-every N] [--status-every S] [--dev]\n"
+                     "       vb-runtime --offline-export PATH|- --config PATH "
+                     "[--max-seconds S] [--open-timeout-s S]\n");
         return 2;
+    }
+    if ((has_max_s || has_open_s) && !offline_export) { std::fprintf(stderr, "--max-seconds/--open-timeout-s require --offline-export\n"); return 2; }
+    if (offline_export) {
+        if (!*offline_export || !config_path || !*config_path || standalone || listen_path ||
+            parity_dir || dev || output || has_version || has_live_opt) {
+            std::fprintf(stderr, "invalid --offline-export arguments or conflicting flags\n"); return 2;
+        }
+        return vb::run_offline_export({config_path, offline_export, max_seconds, open_timeout_s});
+    }
+    if (has_version) {
+#ifdef VB_WITH_TLS
+        std::printf("%s tls:on\n", vb::runtime_version());
+#else
+        std::printf("%s tls:off\n", vb::runtime_version());
+#endif
+        return 0;
     }
     // §6.12: production base images set VB_PRODUCTION=1; --dev is refused.
     if (dev && std::getenv("VB_PRODUCTION") != nullptr) {

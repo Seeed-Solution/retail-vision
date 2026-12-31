@@ -6,7 +6,9 @@
 // are safe for concurrent Run() calls, so every InferenceContext shares it.
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -18,6 +20,7 @@
 #include "dev_tensor.h"
 #include "sha256.h"
 #include "sources/gst_source.h"
+#include "sources/offline_source.h"
 #include "sources/synthetic.h"
 #include "vb/decoder.h"
 #include "vb/json.h"
@@ -180,6 +183,55 @@ void preprocess(const FrameBuf& f, const LetterboxGeom& g,
     }
 }
 
+struct CpuParsedCfg { InputSpec in; std::string dec = "yolox", model_path, want_sha; int intra_threads = 2; };
+bool parse_cpu_config(const Json& j, CpuParsedCfg& out, std::string& err, bool check_dec = true) {
+    try {
+        if (!j.is_object()) { err = "cpu backend json must be object"; return false; }
+        auto mp = j.find("model_path");
+        if (mp == j.end() || !mp->is_string() || mp->get<std::string>().empty()) { err = "cpu backend requires backend.model_path"; return false; }
+        out.model_path = mp->get<std::string>();
+        if (auto it = j.find("intra_threads"); it != j.end()) {
+            int t = 0; bool ok = it->is_number_integer() && (it->is_number_unsigned() ? (it->get<uint64_t>() <= static_cast<uint64_t>(INT_MAX) && ((t = static_cast<int>(it->get<uint64_t>())), true)) : (it->get<int64_t>() >= INT_MIN && it->get<int64_t>() <= INT_MAX && ((t = static_cast<int>(it->get<int64_t>())), true)));
+            if (!ok) { err = "backend.intra_threads must be integer"; return false; }
+            out.intra_threads = std::max(1, t);
+        }
+        if (auto sh = j.find("model_sha256"); sh != j.end()) {
+            if (!sh->is_string()) { err = "backend.model_sha256 must be string"; return false; }
+            out.want_sha = sh->get<std::string>();
+            if (!out.want_sha.empty() && !is_sha256_hex(out.want_sha)) { err = "backend.model_sha256 must be 64 hex characters"; return false; }
+        }
+        if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
+            if (dj->is_object()) {
+                if (auto t = dj->find("type"); t != dj->end()) { if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; } out.dec = t->get<std::string>(); }
+                if (check_dec && !make_decoder(dj->dump(), err)) return false;
+            } else if (dj->is_string()) { out.dec = dj->get<std::string>(); if (out.dec != "yolox") { err = "cpu backend: unsupported decoder '" + out.dec + "'"; return false; } }
+            else { err = "backend.decoder must be object or string"; return false; }
+        }
+        out.in = InputSpec::default_for_decoder(out.dec);
+        if (auto aj = j.find("align"); aj != j.end() && !aj->is_null()) {
+            if (!aj->is_string()) { err = "backend.align must be center or top_left"; return false; }
+            try { out.in.align = align_from_string(aj->get<std::string>()); } catch (const std::invalid_argument&) { err = "backend.align must be center or top_left"; return false; }
+        }
+        if (auto ij = j.find("input"); ij != j.end() && !ij->is_null()) {
+            if (!ij->is_object()) { err = "backend.input must be object"; return false; }
+            if (auto cj = ij->find("color_order"); cj != ij->end() && !cj->is_null()) {
+                if (!cj->is_string()) { err = "backend.input.color_order must be bgr or rgb"; return false; }
+                const std::string co = cj->get<std::string>();
+                if (co == "bgr") out.in.color_order = ColorOrder::BGR; else if (co == "rgb") out.in.color_order = ColorOrder::RGB;
+                else { err = "backend.input.color_order must be bgr or rgb"; return false; }
+            }
+            if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
+                if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
+                const double dv = dvj->get<double>(); const float fv = static_cast<float>(dv);
+                const double max_px = (fv > 0.0f) ? (255.0 / static_cast<double>(fv)) : -1.0;
+                if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f) || !std::isfinite(max_px) || max_px > static_cast<double>(std::numeric_limits<float>::max())) { err = "backend.input.divide must be finite positive float32"; return false; }
+                out.in.divide = fv;
+            }
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+}
+
 class CpuBackend;
 
 class CpuContext : public InferenceContext, public RawTensorSource {
@@ -212,62 +264,17 @@ public:
             err = "cpu backend requires backend.model_path";
             return;
         }
+        CpuParsedCfg pc;
+        if (!parse_cpu_config(j, pc, err, false)) return;
         auto dj = j.find("decoder");
         if (dj != j.end() && dj->is_object()) {
             // §6.11 M1.15: backend.decoder object selects the shared decoder.
             decoder_ = make_decoder(dj->dump(), err);
             if (!decoder_) return;
             decoder_is_raw_ = dj->value("type", std::string()) == "raw";  // §6.12
-        } else {
-            std::string decoder =
-                (dj != j.end() && dj->is_string()) ? dj->get<std::string>() : "yolox";
-            if (decoder != "yolox") {
-                err = "cpu backend: unsupported decoder '" + decoder + "'";
-                return;
-            }
         }
-        // backend.input: what the model's input tensor expects. Absent, it
-        // follows the decoder family's own convention (the frame format from
-        // the pipeline says nothing about the model).
-        {
-            const std::string dec_type =
-                (dj != j.end() && dj->is_object())
-                    ? dj->value("type", std::string("yolox"))
-                    : "yolox";
-            input_ = InputSpec::default_for_decoder(dec_type);
-            if (j.contains("align")) {
-                if (!j.at("align").is_string()) {
-                    err = "backend.align must be center or top_left";
-                    return;
-                }
-                try {
-                    input_.align = align_from_string(j.at("align").get<std::string>());
-                } catch (const std::invalid_argument&) {
-                    err = "backend.align must be center or top_left";
-                    return;
-                }
-            }
-            auto ij = j.find("input");
-            if (ij != j.end() && ij->is_object()) {
-                if (ij->contains("color_order")) {
-                    const std::string co = ij->at("color_order").get<std::string>();
-                    if (co == "bgr") input_.color_order = ColorOrder::BGR;
-                    else if (co == "rgb") input_.color_order = ColorOrder::RGB;
-                    else { err = "backend.input.color_order must be bgr or rgb"; return; }
-                }
-                if (ij->contains("divide")) {
-                    const double dv = ij->at("divide").get<double>();
-                    if (!std::isfinite(dv) || !(dv > 0.0)) {
-                        err = "backend.input.divide must be finite and > 0";
-                        return;
-                    }
-                    input_.divide = static_cast<float>(dv);
-                }
-            }
-        }
-        model_path_ = j.at("model_path").get<std::string>();
-        int threads = j.value("intra_threads", 2);
-        const std::string want_sha = j.value("model_sha256", std::string());
+        input_ = pc.in; model_path_ = pc.model_path; int threads = pc.intra_threads;
+        const std::string want_sha = pc.want_sha;
         if (!want_sha.empty() && !is_sha256_hex(want_sha)) {
             err = "backend.model_sha256 must be 64 hex characters";
             return;
@@ -710,6 +717,16 @@ std::unique_ptr<Backend> make_cpu_backend(const std::string& backend_json,
     auto b = std::make_unique<CpuBackend>(backend_json, err);
     if (!err.empty() || !b->ok()) return nullptr;
     return b;
+}
+
+bool cpu_effective_preprocess(const std::string& backend_json, EffectivePreprocess& out, std::string& err) {
+    try {
+        CpuParsedCfg pc;
+        if (!parse_cpu_config(backend_json.empty() ? Json::object() : json_parse(backend_json), pc, err)) return false;
+        out = EffectivePreprocess{}; out.color_order = (pc.in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
+        out.divide = static_cast<double>(pc.in.divide); out.align = (pc.in.align == Align::TopLeft) ? "top_left" : "center";
+        out.pad_value = 114; out.decoder_type = pc.dec; return true;
+    } catch (const std::exception& e) { err = std::string("cpu backend json: ") + e.what(); return false; }
 }
 
 }  // namespace vb
