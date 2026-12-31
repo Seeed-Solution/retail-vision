@@ -54,39 +54,38 @@ void check_proc_sigblk(pid_t pid) {
     }
     ::closedir(d); CHECK(checked >= 2);
 }
-void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts_src, bool sha_null) {
-    CHECK(recs.size() >= 2); uint64_t nf = 0; int64_t prev_pts = -1;
+bool is_native_jsonl_valid(const std::vector<Json>& recs, const std::string& pts_src, bool sha_null) {
+    auto nn_i = [](const Json& v, int64_t& o) { if (!v.is_number_integer() || (v.is_number_unsigned() && v.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX))) return false; o = v.get<int64_t>(); return o >= 0; };
+    auto pos_i = [&](const Json& v) { int64_t o = 0; return nn_i(v, o) && o > 0; };
+    auto hw_ok = [&](const Json& a) { return a.is_array() && a.size() == 2 && pos_i(a[0]) && pos_i(a[1]); };
+    if (recs.size() < 2) return false; int64_t nf = 0, prev_pts = -1;
     for (size_t i = 0; i + 1 < recs.size(); ++i) {
-        const Json& j = recs[i]; CHECK_STREQ(j.at("schema").get<std::string>(), "vb.offline-frame/1");
-        CHECK(!j.at("source").get<std::string>().empty() && !j.at("stream_id").get<std::string>().empty());
-        CHECK(j.at("stream_epoch").get<int64_t>() >= 0 && j.at("presentation_index").get<uint64_t>() == nf);
-        int64_t pts = j.at("media_pts_ns").get<int64_t>(); CHECK(pts >= 0 && (prev_pts < 0 || pts >= prev_pts)); prev_pts = pts;
-        const auto& hw = j.at("model_input_hw");
-        CHECK(j.at("src_w").get<int>() > 0 && j.at("src_h").get<int>() > 0 && hw.size() == 2 && hw[0].get<int>() > 0 && hw[1].get<int>() > 0);
+        const Json& j = recs[i]; int64_t ep = 0, pi = 0, pts = 0;
+        if (j.at("schema").get<std::string>() != "vb.offline-frame/1" || j.at("source").get<std::string>().empty() || j.at("stream_id").get<std::string>().empty()) return false;
+        if (!nn_i(j.at("stream_epoch"), ep) || !nn_i(j.at("presentation_index"), pi) || pi != nf || !nn_i(j.at("media_pts_ns"), pts) || (prev_pts >= 0 && pts < prev_pts)) return false;
+        prev_pts = pts; if (!pos_i(j.at("src_w")) || !pos_i(j.at("src_h")) || !hw_ok(j.at("model_input_hw"))) return false;
         const Json& lb = j.at("letterbox");
-        CHECK(lb.at("scale").get<double>() > 0.0 && lb.at("pad_x").get<double>() >= 0.0 && lb.at("pad_y").get<double>() >= 0.0);
-        CHECK(lb.at("align").get<std::string>() == "center" || lb.at("align").get<std::string>() == "top_left");
-        CHECK_STREQ(j.at("coord_space").get<std::string>(), "source_norm_xyxy");
-        CHECK(std::isfinite(j.at("inference_ms").get<double>()) && j.at("inference_ms").get<double>() >= 0.0);
+        if (!(lb.at("scale").get<double>() > 0.0) || lb.at("pad_x").get<double>() < 0.0 || lb.at("pad_y").get<double>() < 0.0) return false;
+        if (lb.at("align").get<std::string>() != "center" && lb.at("align").get<std::string>() != "top_left") return false;
+        if (j.at("coord_space").get<std::string>() != "source_norm_xyxy" || !std::isfinite(j.at("inference_ms").get<double>()) || j.at("inference_ms").get<double>() < 0.0) return false;
         for (const auto& d : j.at("detections")) {
-            double sc = d.at("score").get<double>(); const auto& b = d.at("box");
-            CHECK(d.contains("box") && !d.contains("bbox") && d.at("class_id").get<int>() >= 0 && std::isfinite(sc) && sc >= 0.0 && sc <= 1.0);
-            CHECK(b.size() == 4 && b[0].get<double>() >= 0.0 && b[1].get<double>() >= 0.0 && b[2].get<double>() <= 1.0 && b[3].get<double>() <= 1.0 && b[2].get<double>() > b[0].get<double>() && b[3].get<double>() > b[1].get<double>());
+            int64_t cid = 0; double sc = d.at("score").get<double>(); const auto& b = d.at("box");
+            if (!d.contains("box") || d.contains("bbox") || !nn_i(d.at("class_id"), cid) || !std::isfinite(sc) || sc < 0.0 || sc > 1.0) return false;
+            if (!b.is_array() || b.size() != 4 || b[0].get<double>() < 0.0 || b[1].get<double>() < 0.0 || b[2].get<double>() > 1.0 || b[3].get<double>() > 1.0 || !(b[2].get<double>() > b[0].get<double>() && b[3].get<double>() > b[1].get<double>())) return false;
         }
         ++nf;
     }
-    const Json& e = recs.back(); CHECK_STREQ(e.at("schema").get<std::string>(), "vb.offline-eof/1");
-    CHECK(e.at("total_frames").get<uint64_t>() == nf && e.at("degenerate_boxes_dropped").get<uint64_t>() >= 0);
-    CHECK_STREQ(e.at("eof_reason").get<std::string>(), "eof"); CHECK_STREQ(e.at("error").get<std::string>(), "");
-    CHECK_STREQ(e.at("frame_completeness").get<std::string>(), "decoded_complete");
-    CHECK(!e.at("backend").get<std::string>().empty() && !e.at("decode_path").get<std::string>().empty());
-    if (sha_null) { CHECK(e.at("model_sha256").is_null()); CHECK_STREQ(e.at("model_id").get<std::string>(), "synthetic"); }
-    else { const auto sh = e.at("model_sha256").get<std::string>(); CHECK(sh.size() == 64); for (unsigned char c : sh) CHECK(std::isxdigit(c) != 0); }
-    const Json& pr = e.at("preprocess"); const auto& phw = pr.at("model_input_hw");
-    for (const char* k : {"color_order", "divide", "align", "pad_value", "model_input_hw", "score_threshold", "nms_threshold", "decoder_type"}) CHECK(pr.contains(k));
-    CHECK(phw.size() == 2 && phw[0].get<int>() > 0 && phw[1].get<int>() > 0 && pr.at("divide").is_number() && pr.at("divide").get<double>() > 0.0);
-    CHECK_STREQ(pr.at("pts_source").get<std::string>(), pts_src);
+    const Json& e = recs.back(); int64_t tf = 0, dg = 0;
+    if (e.at("schema").get<std::string>() != "vb.offline-eof/1" || !nn_i(e.at("total_frames"), tf) || tf != nf || !nn_i(e.at("degenerate_boxes_dropped"), dg)) return false;
+    if (e.at("eof_reason").get<std::string>() != "eof" || !e.at("error").get<std::string>().empty() || e.at("frame_completeness").get<std::string>() != "decoded_complete") return false;
+    if (e.at("backend").get<std::string>().empty() || e.at("decode_path").get<std::string>().empty()) return false;
+    if (sha_null) { if (!e.at("model_sha256").is_null() || e.at("model_id").get<std::string>() != "synthetic") return false; }
+    else { if (!e.at("model_sha256").is_string()) return false; const auto sh = e.at("model_sha256").get<std::string>(); if (sh.size() != 64) return false; for (unsigned char c : sh) if (!std::isxdigit(c)) return false; }
+    const Json& pr = e.at("preprocess");
+    for (const char* k : {"color_order", "divide", "align", "pad_value", "model_input_hw", "score_threshold", "nms_threshold", "decoder_type"}) if (!pr.contains(k)) return false;
+    return hw_ok(pr.at("model_input_hw")) && pr.at("divide").is_number() && pr.at("divide").get<double>() > 0.0 && pr.at("pts_source").get<std::string>() == pts_src;
 }
+void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts_src, bool sha_null) { CHECK(is_native_jsonl_valid(recs, pts_src, sha_null)); }
 
 void test_inv_geom_and_format() {
     vb::WireFrameRec wr; wr.seq = 12; wr.wall_ms = 1000.5; wr.src_w = 1280; wr.src_h = 720; wr.model_w = wr.model_h = 640;
@@ -154,7 +153,16 @@ void test_oexcl_and_cli_safety() {
     { int pp[2]; CHECK(::pipe(pp) == 0); vb::OfflineOps to; to.skip_sigmask = true; to.stdout_fd_override = pp[1];
       to.backend_factory = [](const std::string&, const std::string&, std::string&) -> std::unique_ptr<vb::Backend> { throw std::runtime_error("boom"); };
       CHECK(vb::run_offline_export({cfg, "-", 0, 0}, &to) == 1 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0); ::close(pp[0]); ::close(pp[1]); }
-    std::printf("offline[2]: O_EXCL, M01 dev, M02 full-backend+throw, m01 CLI+ot & m02 socket OK\n");
+    // R3-M01: baseline max_batch=0 succeeds in both --parity and --offline-export
+    { const std::string sb0 = g_tmp + "/sb0.json", pd = g_tmp + "/p_syn", so = g_tmp + "/sb0.jsonl";
+      write_text(sb0, R"({"backend":{"name":"synthetic","max_batch":0},"streams":[{"stream_id":"a","url":"synthetic://?frames=2&w=64&h=64"}]})");
+      CHECK(::mkdir(pd.c_str(), 0755) == 0 && run_subproc({g_bin, "--parity", pd, "--config", sb0, "--frames", "2"}) == 0 && run_subproc({g_bin, "--offline-export", so, "--config", sb0}) == 0);
+      auto sr = read_jsonl(so); validate_native_jsonl(sr, "synthetic_generated", true);
+      auto m1 = sr; m1[0]["model_input_hw"] = Json::array({1.5, 64}); CHECK(!is_native_jsonl_valid(m1, "synthetic_generated", true));
+      auto m2 = sr; m2.back()["preprocess"]["model_input_hw"] = Json::array({1.5, 64}); CHECK(!is_native_jsonl_valid(m2, "synthetic_generated", true));
+      auto m3 = sr; m3.back()["degenerate_boxes_dropped"] = -1; CHECK(!is_native_jsonl_valid(m3, "synthetic_generated", true));
+      auto m4 = sr; m4.back()["total_frames"] = -1; CHECK(!is_native_jsonl_valid(m4, "synthetic_generated", true)); }
+    std::printf("offline[2]: O_EXCL, M01 dev, M02 full-backend+throw, R3-M01/m01, m01 CLI+ot & m02 socket OK\n");
 }
 
 void test_pipe_pollerr_and_cancel_tail() {
@@ -325,9 +333,10 @@ void test_gst_real_media() {
     validate_native_jsonl(read_jsonl(out), "synthetic_generated", true);
 #if defined(VB_HAVE_CPU_BACKEND)
     CHECK(!g_onnx.empty() && exists(g_onnx));  // never silently skip CPU e2e!
-    const std::string ccfg = g_tmp + "/cpu_e2e.json", cout = g_tmp + "/cpu_e2e.jsonl";
-    write_text(ccfg, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"("},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
-    CHECK(run_subproc({g_bin, "--offline-export", cout, "--config", ccfg}) == 0);
+    const std::string ccfg = g_tmp + "/cpu_e2e.json", cout = g_tmp + "/cpu_e2e.jsonl", cp0 = g_tmp + "/cp0.json", pdc = g_tmp + "/p_cpu";
+    write_text(ccfg, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"(","intra_threads":0},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
+    write_text(cp0, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"(","intra_threads":0},"streams":[{"stream_id":"a","url":"synthetic://?frames=2&w=64&h=64"}]})");
+    CHECK(::mkdir(pdc.c_str(), 0755) == 0 && run_subproc({g_bin, "--parity", pdc, "--config", cp0, "--frames", "2"}) == 0 && run_subproc({g_bin, "--offline-export", cout, "--config", ccfg}) == 0);
     auto crecs = read_jsonl(cout); validate_native_jsonl(crecs, "media_pts", false); CHECK(crecs.size() == 10);
     // M05 + R2-m05: divide=1e80 -> exit 2; divide/score/nms=1e-8 -> exit 0 faithful float round-trip
     const std::string d80 = g_tmp + "/d80.json", d8 = g_tmp + "/d8.json", d8o = g_tmp + "/d8.jsonl", ms = g_tmp + "/ms.json";
