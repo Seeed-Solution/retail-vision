@@ -390,3 +390,47 @@ def test_m4_m5_m6_n1_n2_n3_bounds_atomic_write_and_strict_parsing(tmp_path: path
     dup_k = tmp_path / "dupk.jsonl"
     dup_k.write_text('{"frame_index":3,"frame_index":0,"objects":[]}\n', encoding="utf-8")
     assert _run_imp("--format", "ultralytics", "--in", str(dup_k), "--out", str(tmp_path / "n3c.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+
+
+def test_r2_null_meta_geom_across_coord_spaces_and_decimal_nonneg_wh(tmp_path: pathlib.Path):
+    base_e = _write_jsonl(tmp_path / "be.jsonl", [
+        {"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 1.0, "bbox": [10, 10, 30, 30]}]},
+    ])
+    # R2-M1: explicit null bbox_format (and producer/class_map) fails exit 2 in --meta, JSONL meta, and wrapped meta
+    m_null = tmp_path / "m_null.json"; m_null.write_text('{"bbox_format":null}', encoding="utf-8")
+    out_n = tmp_path / "out_null.jsonl"
+    assert _run_imp("--format", "external", "--in", str(base_e), "--meta", str(m_null), "--out", str(out_n), "--src-w", "100", "--src-h", "100").returncode == 2
+    assert not out_n.exists()
+    j_null = tmp_path / "j_null.jsonl"
+    j_null.write_text('{"schema":"vb.external-meta/1","bbox_format":null}\n' + base_e.read_text(encoding="utf-8"), encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(j_null), "--out", str(out_n), "--src-w", "100", "--src-h", "100").returncode == 2
+    w_null = tmp_path / "w_null.json"
+    w_null.write_text('{"schema":"vb.external-det/1","meta":{"bbox_format":null,"src_w":100,"src_h":100},"frames":[{"presentation_index":0,"detections":[]}]}', encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(w_null), "--out", str(out_n)).returncode == 2
+    # Omitted bbox_format still defaults to xyxy
+    assert _run_imp("--format", "external", "--in", str(base_e), "--out", str(tmp_path / "ok_def.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 0
+
+    # R2-M2: geometry validation & CLI-vs-meta conflict checks run regardless of coord_space
+    for meta_obj, extra in (
+        ({"scale": 0}, ["--scale", "1e-10"]),
+        ({"coord_space": "source_px", "scale": 0.5}, ["--scale", "1"]),
+        ({"coord_space": "source_norm", "model_hw": [640, 640]}, ["--model-hw", "384,640"]),
+    ):
+        mp = tmp_path / "gm.json"; mp.write_text(json.dumps(meta_obj), encoding="utf-8")
+        go = tmp_path / "go.jsonl"
+        assert _run_imp("--format", "external", "--in", str(base_e), "--meta", str(mp), "--out", str(go), "--src-w", "100", "--src-h", "100", *extra).returncode == 2
+        assert not go.exists()
+    # Plain source_norm without geometry passes
+    assert _run_imp("--format", "external", "--in", str(_write_jsonl(tmp_path / "sn.jsonl", [{"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 0.9, "bbox": [0.1, 0.1, 0.3, 0.3]}]}])),
+                    "--coord-space", "source_norm", "--out", str(tmp_path / "sn_out.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 0
+
+    # R2-N1: -1e-400 width/height rejected in external xywh and deepstream rect_params; 0 allowed as degenerate
+    m_xywh = tmp_path / "xywh.json"; m_xywh.write_text('{"bbox_format":"xywh"}', encoding="utf-8")
+    e_neg = tmp_path / "e_neg.jsonl"; e_neg.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":1,"bbox":[10,10,-1e-400,30]}]}\n', encoding="utf-8")
+    ds_neg = tmp_path / "ds_neg.jsonl"; ds_neg.write_text('{"frame_num":0,"buf_pts":0,"objects":[{"class_id":0,"confidence":1,"rect_params":{"left":10,"top":10,"width":30,"height":-1e-400}}]}\n', encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(e_neg), "--meta", str(m_xywh), "--out", str(tmp_path / "x1.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    assert _run_imp("--format", "deepstream", "--in", str(ds_neg), "--out", str(tmp_path / "x2.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    e_zero = tmp_path / "e_zero.jsonl"; e_zero.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":1,"bbox":[10,10,0,30]}]}\n', encoding="utf-8")
+    oz = tmp_path / "oz.jsonl"
+    assert _run_imp("--format", "external", "--in", str(e_zero), "--meta", str(m_xywh), "--out", str(oz), "--src-w", "100", "--src-h", "100").returncode == 0
+    assert json.loads(oz.read_text(encoding="utf-8").splitlines()[-1])["degenerate_boxes_dropped"] == 1

@@ -38,6 +38,12 @@ VALID_FORMATS = ("external", "ultralytics", "deepstream", "tensorrt")
 VALID_COORD_SPACES = ("source_px", "source_norm", "model_canvas_px")
 VALID_ALIGNS = ("center", "top_left")
 VALID_BBOX_FORMATS = ("xyxy", "xywh")
+KNOWN_META_KEYS = (
+    "bbox_format", "coord_space", "stream_id", "stream_epoch",
+    "producer", "source", "preprocess", "class_map",
+    "align", "scale", "pad_x", "pad_y", "model_hw", "model_w", "model_h",
+    "src_w", "src_h", "total_frames", "end_frame",
+)
 _INT_STEM_RE = re.compile(r"^[0-9]+$")
 _HW_SEP_RE = re.compile(r"^\s*([0-9]+)\s*[,xX]\s*([0-9]+)\s*$")
 
@@ -173,12 +179,14 @@ def _parse_finite_decimal(val: Any, name: str) -> Decimal:
     raise ImportValidationError(f"{name} must be a finite number, got {val!r}")
 
 
-def _parse_float(val: Any, name: str, *, score: bool = False, positive: bool = False) -> float:
+def _parse_float(val: Any, name: str, *, score: bool = False, positive: bool = False, non_negative: bool = False) -> float:
     dec = _parse_finite_decimal(val, name)
     if score and (dec < 0 or dec > 1):
         raise ImportValidationError(f"{name} must be in [0, 1], got {dec}")
     if positive and dec <= 0:
         raise ImportValidationError(f"{name} must be > 0, got {dec}")
+    if non_negative and dec < 0:
+        raise ImportValidationError(f"{name} must be >= 0, got {dec}")
     try:
         fval = float(dec)
     except OverflowError as exc:
@@ -290,11 +298,11 @@ def _letterbox_params(src_w: int, src_h: int, model_w: int, model_h: int, align:
     return (scale, float((model_w - sw) // 2), float((model_h - sh) // 2)) if align == "center" else (scale, 0.0, 0.0)
 
 
-def _build_inv_geom(
-    src_w: int, src_h: int, meta: dict[str, Any],
+def _resolve_geom(
+    coord_space: str, src_w: int, src_h: int, meta: dict[str, Any],
     cli_hw: tuple[int, int] | None, cli_w: int | None, cli_h: int | None,
     cli_align: str | None, cli_scale: float | None, cli_pad_x: float | None, cli_pad_y: float | None,
-) -> InvGeom:
+) -> InvGeom | None:
     mh, mw = _extract_hw_pair(meta.get("model_hw"), meta.get("model_h"), meta.get("model_w"), "meta.")
     ch, cw = _extract_hw_pair(cli_hw, cli_h, cli_w, "CLI ")
     model_h, model_w = _merge_opt("model-h", ch, mh), _merge_opt("model-w", cw, mw)
@@ -317,18 +325,20 @@ def _build_inv_geom(
     pad_y = _merge_opt("pad-y", c_py, m_py, is_float=True)
 
     explicit = [scale is not None, pad_x is not None, pad_y is not None]
+    if all(explicit) and model_h is not None and model_w is not None and align is not None:
+        assert scale is not None and pad_x is not None and pad_y is not None
+        cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
+        if not (math.isclose(scale, cs, rel_tol=1e-9, abs_tol=0.0)
+                and math.isclose(pad_x, cpx, rel_tol=1e-9, abs_tol=1e-9)
+                and math.isclose(pad_y, cpy, rel_tol=1e-9, abs_tol=1e-9)):
+            raise ImportValidationError("contradictory dual geometry: explicit scale/pad disagrees with model_hw + align")
+    if coord_space != "model_canvas_px":
+        return None
     if any(explicit):
         if not all(explicit):
             raise ImportValidationError("model_canvas_px explicit geometry requires scale, pad_x, and pad_y")
         assert scale is not None and pad_x is not None and pad_y is not None
-        if model_h is not None and model_w is not None and align is not None:
-            cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
-            if not (math.isclose(scale, cs, rel_tol=1e-9, abs_tol=0.0)
-                    and math.isclose(pad_x, cpx, rel_tol=1e-9, abs_tol=1e-9)
-                    and math.isclose(pad_y, cpy, rel_tol=1e-9, abs_tol=1e-9)):
-                raise ImportValidationError("contradictory dual geometry: explicit scale/pad disagrees with model_hw + align")
         return InvGeom(src_w, src_h, model_w, model_h, scale, pad_x, pad_y, align)
-
     if model_h is None or model_w is None or align is None:
         raise ImportValidationError("coord_space=model_canvas_px requires (model_hw [H, W] + align) or explicit (scale, pad_x, pad_y)")
     cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
@@ -358,11 +368,12 @@ def _parse_kpts(raw: Any, ctx: str, *, allow_ult_dict: bool = False) -> list[tup
 def _parse_box(raw: Any, ctx: str, bbox_format: str = "xyxy") -> tuple[float, float, float, float]:
     if not isinstance(raw, list) or len(raw) != 4:
         raise ImportValidationError(f"{ctx} must be a 4-element list")
-    v0, v1, v2, v3 = (_parse_float(raw[i], f"{ctx}[{i}]") for i in range(4))
     if bbox_format == "xywh":
-        if v2 < 0.0 or v3 < 0.0:
-            raise ImportValidationError(f"{ctx} xywh width/height must be >= 0")
+        v0, v1 = _parse_float(raw[0], f"{ctx}[0]"), _parse_float(raw[1], f"{ctx}[1]")
+        v2 = _parse_float(raw[2], f"{ctx}[2]", non_negative=True)
+        v3 = _parse_float(raw[3], f"{ctx}[3]", non_negative=True)
         return v0, v1, v0 + v2, v1 + v3
+    v0, v1, v2, v3 = (_parse_float(raw[i], f"{ctx}[{i}]") for i in range(4))
     if v2 < v0 or v3 < v1:
         raise ImportValidationError(f"{ctx} has inverted coordinates: [{v0}, {v1}, {v2}, {v3}]")
     return v0, v1, v2, v3
@@ -564,9 +575,9 @@ def _parse_deepstream(path: pathlib.Path) -> list[RawFrame]:
             rp = obj["rect_params"]
             if any(k not in rp for k in ("left", "top", "width", "height")):
                 raise ImportValidationError(f"{dctx}.rect_params missing left/top/width/height")
-            left, top, w, h = (_parse_float(rp[k], f"{dctx}.{k}") for k in ("left", "top", "width", "height"))
-            if w < 0.0 or h < 0.0:
-                raise ImportValidationError(f"{dctx}.rect_params width/height must be >= 0")
+            left, top = _parse_float(rp["left"], f"{dctx}.left"), _parse_float(rp["top"], f"{dctx}.top")
+            w = _parse_float(rp["width"], f"{dctx}.width", non_negative=True)
+            h = _parse_float(rp["height"], f"{dctx}.height", non_negative=True)
             cid, cname = _parse_class_fields(obj, "class_id", ("class_name", "label"), dctx)
             dets.append(RawDetection(cid, cname, _parse_float(obj["confidence"], f"{dctx}.confidence", score=True), (left, top, left + w, top + h), _parse_kpts(obj.get("keypoints"), dctx)))
         frames.append(RawFrame(pidx, pts, dets, sw, sh, sid, sep))
@@ -785,6 +796,9 @@ def _sanitize_json(val: Any, ctx: str) -> Any:
 
 
 def _validate_single_meta(meta: dict[str, Any], ctx: str) -> None:
+    for key in KNOWN_META_KEYS:
+        if key in meta and meta[key] is None:
+            raise ImportValidationError(f"{ctx}.{key} cannot be null (omit key to leave unset)")
     if meta.get("stream_id") is not None and (not isinstance(meta["stream_id"], str) or not meta["stream_id"]):
         raise ImportValidationError(f"{ctx}.stream_id must be a non-empty string")
     if meta.get("stream_epoch") is not None:
@@ -909,7 +923,7 @@ def import_external(
     if manifest_path is not None:
         input_files.append(manifest_path)
     has_pts, eff_w, eff_h = _validate_sequence_and_dims(raw_frames, meta, manifest, eff_sid, eff_ep, src_w, src_h)
-    inv_geom = _build_inv_geom(eff_w, eff_h, meta, model_hw, model_w, model_h, align, scale, pad_x, pad_y) if eff_cs == "model_canvas_px" else None
+    inv_geom = _resolve_geom(eff_cs, eff_w, eff_h, meta, model_hw, model_w, model_h, align, scale, pad_x, pad_y)
 
     out_frames, pts_source, completeness, counts = _emit_frames(
         raw_frames, manifest, declared_total, has_pts, fps_frac, omit_empty_frames,
