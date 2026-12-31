@@ -182,30 +182,43 @@ void preprocess(const FrameBuf& f, const LetterboxGeom& g,
 }
 
 bool parse_cpu_input_spec(const Json& j, InputSpec& in, std::string& dec, std::string& err) {
-    auto dj = j.find("decoder");
-    dec = (dj != j.end() && dj->is_object()) ? dj->value("type", std::string("yolox"))
-        : ((dj != j.end() && dj->is_string()) ? dj->get<std::string>() : std::string("yolox"));
-    if ((dj == j.end() || !dj->is_object()) && dec != "yolox") { err = "cpu backend: unsupported decoder '" + dec + "'"; return false; }
-    in = InputSpec::default_for_decoder(dec);
-    if (j.contains("align")) {
-        if (!j.at("align").is_string()) { err = "backend.align must be center or top_left"; return false; }
-        try { in.align = align_from_string(j.at("align").get<std::string>()); }
-        catch (const std::invalid_argument&) { err = "backend.align must be center or top_left"; return false; }
-    }
-    if (auto ij = j.find("input"); ij != j.end() && ij->is_object()) {
-        if (ij->contains("color_order")) {
-            const std::string co = ij->at("color_order").get<std::string>();
-            if (co == "bgr") in.color_order = ColorOrder::BGR;
-            else if (co == "rgb") in.color_order = ColorOrder::RGB;
-            else { err = "backend.input.color_order must be bgr or rgb"; return false; }
+    try {
+        dec = "yolox";
+        if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
+            if (dj->is_object()) {
+                if (auto t = dj->find("type"); t != dj->end() && !t->is_null()) {
+                    if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; }
+                    dec = t->get<std::string>();
+                }
+            } else if (dj->is_string()) {
+                dec = dj->get<std::string>();
+                if (dec != "yolox") { err = "cpu backend: unsupported decoder '" + dec + "'"; return false; }
+            } else { err = "backend.decoder must be object or string"; return false; }
         }
-        if (ij->contains("divide")) {
-            const double dv = ij->at("divide").get<double>();
-            if (!std::isfinite(dv) || !(dv > 0.0)) { err = "backend.input.divide must be finite and > 0"; return false; }
-            in.divide = static_cast<float>(dv);
+        in = InputSpec::default_for_decoder(dec);
+        if (auto aj = j.find("align"); aj != j.end() && !aj->is_null()) {
+            if (!aj->is_string()) { err = "backend.align must be center or top_left"; return false; }
+            try { in.align = align_from_string(aj->get<std::string>()); }
+            catch (const std::invalid_argument&) { err = "backend.align must be center or top_left"; return false; }
         }
-    }
-    return true;
+        if (auto ij = j.find("input"); ij != j.end() && !ij->is_null()) {
+            if (!ij->is_object()) { err = "backend.input must be object"; return false; }
+            if (auto cj = ij->find("color_order"); cj != ij->end() && !cj->is_null()) {
+                if (!cj->is_string()) { err = "backend.input.color_order must be bgr or rgb"; return false; }
+                const std::string co = cj->get<std::string>();
+                if (co == "bgr") in.color_order = ColorOrder::BGR;
+                else if (co == "rgb") in.color_order = ColorOrder::RGB;
+                else { err = "backend.input.color_order must be bgr or rgb"; return false; }
+            }
+            if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
+                if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
+                const double dv = dvj->get<double>(); const float fv = static_cast<float>(dv);
+                if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f)) { err = "backend.input.divide must be finite positive float32"; return false; }
+                in.divide = fv;
+            }
+        }
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
 }
 
 class CpuBackend;
@@ -697,17 +710,17 @@ std::unique_ptr<Backend> make_cpu_backend(const std::string& backend_json,
 }
 
 bool cpu_effective_preprocess(const std::string& backend_json, EffectivePreprocess& out, std::string& err) {
-    Json j;
-    try { j = backend_json.empty() ? Json::object() : json_parse(backend_json); }
-    catch (const std::exception& e) { err = std::string("cpu backend json: ") + e.what(); return false; }
-    InputSpec in; std::string dec;
-    if (!parse_cpu_input_spec(j, in, dec, err)) return false;
-    out = EffectivePreprocess{};
-    out.color_order = (in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
-    out.divide = static_cast<double>(in.divide);
-    out.align = (in.align == Align::TopLeft) ? "top_left" : "center";
-    out.pad_value = 114; out.decoder_type = dec;
-    return true;
+    try {
+        Json j = backend_json.empty() ? Json::object() : json_parse(backend_json);
+        InputSpec in; std::string dec;
+        if (!parse_cpu_input_spec(j, in, dec, err)) return false;
+        out = EffectivePreprocess{};
+        out.color_order = (in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
+        out.divide = static_cast<double>(in.divide);
+        out.align = (in.align == Align::TopLeft) ? "top_left" : "center";
+        out.pad_value = 114; out.decoder_type = dec;
+        return true;
+    } catch (const std::exception& e) { err = std::string("cpu backend json: ") + e.what(); return false; }
 }
 
 }  // namespace vb

@@ -29,6 +29,7 @@ void close_pad_state(const std::shared_ptr<PadState>& st, GstElement*& pipeline,
 gboolean gst_offline_autoplug_continue(GstElement*, GstPad*, GstCaps* caps, gpointer ud);
 void gst_offline_pad_added(GstElement*, GstPad* pad, gpointer ud);
 void gst_offline_no_more_pads(GstElement*, gpointer ud);
+bool gst_offline_extract_rgb(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err);
 bool gst_offline_open_loop(GstElement* pipeline, GstElement* sink, const std::shared_ptr<PadState>& st,
                            const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, int64_t& prev_pts, std::string& err);
 OfflineReadStatus gst_offline_read_loop(GstElement* pipeline, GstElement* sink, const std::shared_ptr<PadState>& st,

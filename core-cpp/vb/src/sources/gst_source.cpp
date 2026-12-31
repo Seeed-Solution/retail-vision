@@ -406,10 +406,10 @@ std::unique_ptr<FrameSource> make_gst_source(const StreamSpec& s, std::string& e
 namespace {
 class CpuGstOfflineSource : public OfflineSource {
 public:
-    explicit CpuGstOfflineSource(int in_fd) : in_fd_(in_fd) {}
+    CpuGstOfflineSource() = default;
     ~CpuGstOfflineSource() override { close(); }
-    bool build(std::string& err) {
-        if (in_fd_ < 0) { err = "cpu offline source requires pre-opened regular fd"; return false; }
+    bool build(int in_fd, std::string& err) {
+        if (in_fd < 0) { err = "cpu offline source requires pre-opened regular fd"; return false; }
         const char* nm[7] = {"fdsrc", "decodebin", "capsfilter", "videoconvert", "videoscale", "capsfilter", "appsink"};
         GstElement* e[7] = {};
         for (int i = 0; i < 7; ++i) if (!(e[i] = gst_element_factory_make(nm[i], nullptr))) {
@@ -417,7 +417,7 @@ public:
             for (GstElement* x : e) if (x) gst_object_unref(x);
             return false;
         }
-        g_object_set(e[0], "fd", in_fd_, nullptr);
+        g_object_set(e[0], "fd", in_fd, nullptr);
         GstCaps* ic = gst_caps_new_simple("video/x-raw", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
         GstCaps* oc = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
         g_object_set(e[2], "caps", ic, nullptr); g_object_set(e[5], "caps", oc, nullptr);
@@ -431,6 +431,7 @@ public:
         if (!connect_pad_signal(pad_state_, e[1], "autoplug-continue", G_CALLBACK(gst_offline_autoplug_continue)) ||
             !connect_pad_signal(pad_state_, e[1], "pad-added", G_CALLBACK(gst_offline_pad_added)) ||
             !connect_pad_signal(pad_state_, e[1], "no-more-pads", G_CALLBACK(gst_offline_no_more_pads))) { err = "signal connect failed"; close(); return false; }
+        in_fd_ = in_fd;  // take ownership only after full pipeline build succeeds
         return true;
     }
     bool open(const OfflineStopCheck& stop, std::string& err) override {
@@ -454,8 +455,8 @@ private:
 }  // namespace
 std::unique_ptr<OfflineSource> make_cpu_gst_offline_source(const OfflineSourceSpec& spec, std::string& err) {
     static GstInit init;
-    auto src = std::make_unique<CpuGstOfflineSource>(spec.in_fd);
-    if (!src->build(err)) { src->close(); return nullptr; }
+    auto src = std::make_unique<CpuGstOfflineSource>();
+    if (!src->build(spec.in_fd, err)) { src->close(); return nullptr; }
     return src;
 }
 

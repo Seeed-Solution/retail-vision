@@ -17,6 +17,7 @@
 namespace vb {
 namespace {
 using TimePoint = OfflineOps::TimePoint;
+constexpr double kMaxTimeoutS = 31536000.0;
 struct FileId { dev_t dev = 0; ino_t ino = 0; bool operator<(const FileId& o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); } };
 struct ScopedFd {
     int fd = -1; ScopedFd() = default; explicit ScopedFd(int f) : fd(f) {}
@@ -28,7 +29,14 @@ struct ScopedFd {
 };
 struct PreparedStream { std::string stream_id, url; int64_t stream_epoch = 0; float score_th = 0.35f, nms_th = 0.45f; ScopedFd in_fd; };
 struct PreparedConfig { std::string backend_name, backend_json; double open_timeout_s = 5.0; std::vector<PreparedStream> streams; };
-struct OutputHandle { int fd = -1, saved_flags = -1; bool is_stdout = false, is_reg = false, use_poll = false; };
+struct OutputHandle {
+    int fd = -1, saved_flags = -1; bool is_stdout = false, is_reg = false, use_poll = false; std::function<int(int)> close_fn;
+    void cleanup() {
+        if (is_stdout && saved_flags >= 0) { ::fcntl(fd, F_SETFL, saved_flags); saved_flags = -1; }
+        if (!is_stdout && fd >= 0) { if (close_fn) close_fn(fd); else ::close(fd); fd = -1; }
+    }
+    ~OutputHandle() { cleanup(); }
+};
 double clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
 double round6(double v) { char b[352]; std::snprintf(b, sizeof b, "%.6f", v); double r = std::strtod(b, nullptr); return r == 0.0 ? 0.0 : r; }
 sigset_t stop_sigset() { sigset_t s; sigemptyset(&s); sigaddset(&s, SIGINT); sigaddset(&s, SIGTERM); return s; }
@@ -36,7 +44,6 @@ int default_poll_signal() {
     sigset_t s = stop_sigset(); siginfo_t info{}; timespec zero{0, 0};
     for (;;) { int rc = ::sigtimedwait(&s, &info, &zero); if (rc > 0) return rc; if (errno != EINTR) return 0; }
 }
-
 OfflineOps resolve_ops(const OfflineOps* c) {
     OfflineOps o = c ? *c : OfflineOps{};
     if (!o.now) o.now = [] { return std::chrono::steady_clock::now(); };
@@ -48,10 +55,15 @@ OfflineOps resolve_ops(const OfflineOps* c) {
     if (!o.source_factory) o.source_factory = &create_offline_source;
     return o;
 }
-
+int classify_open_fail(const std::string& path, int e, std::string& err) {
+    if (e == ENXIO || e == EOPNOTSUPP || e == EISDIR) {
+        struct stat st{}; if (::stat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) { err = "input is not a regular file: " + path; return 2; }
+    }
+    err = "cannot open '" + path + "': " + std::strerror(e); return 1;
+}
 int open_verified_reg(const std::string& path, bool need_seek, ScopedFd& out_fd, std::set<FileId>& inodes, std::string& err) {
     int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) { err = "cannot open '" + path + "': " + std::strerror(errno); return 1; }
+    if (fd < 0) return classify_open_fail(path, errno, err);
     ScopedFd g(fd); struct stat st{};
     if (::fstat(fd, &st) != 0) { err = "fstat failed: " + path; return 1; }
     if (!S_ISREG(st.st_mode)) { err = "input is not a regular file: " + path; return 2; }
@@ -59,7 +71,6 @@ int open_verified_reg(const std::string& path, bool need_seek, ScopedFd& out_fd,
     if (int fl = ::fcntl(fd, F_GETFL); fl >= 0 && (fl & O_NONBLOCK)) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     inodes.insert(FileId{st.st_dev, st.st_ino}); out_fd = std::move(g); return 0;
 }
-
 bool read_all_fd(int fd, std::string& out, std::string& err) {
     out.clear(); char buf[8192];
     for (;;) {
@@ -69,23 +80,17 @@ bool read_all_fd(int fd, std::string& out, std::string& err) {
         else if (errno != EINTR) { err = std::string("config read error: ") + std::strerror(errno); return false; }
     }
 }
-
 bool opt_prob(const Json& o, const char* k, float dflt, float& out, std::string& err) {
-    auto it = o.find(k);
-    if (it == o.end() || it->is_null()) { out = dflt; return true; }
-    if (!it->is_number() || !std::isfinite(it->get<double>()) || it->get<double>() < 0.0 || it->get<double>() > 1.0) {
-        err = std::string(k) + " out of [0,1]"; return false;
-    }
+    auto it = o.find(k); if (it == o.end() || it->is_null()) { out = dflt; return true; }
+    if (!it->is_number() || !std::isfinite(it->get<double>()) || it->get<double>() < 0.0 || it->get<double>() > 1.0) { err = std::string(k) + " out of [0,1]"; return false; }
     out = static_cast<float>(it->get<double>()); return true;
 }
-
 bool reject_stream_opts(const Json& o, std::string& err) {
     if (o.contains("roi_crop") && !o.at("roi_crop").is_null()) { err = "roi_crop unsupported"; return false; }
     if (auto it = o.find("max_fps"); it != o.end() && !it->is_null() && (!it->is_number() || !std::isfinite(it->get<double>()) || it->get<double>() != 0.0)) { err = "max_fps > 0 unsupported"; return false; }
     if (auto it = o.find("loop"); it != o.end() && !it->is_null() && (!it->is_boolean() || it->get<bool>())) { err = "loop=true unsupported"; return false; }
     return true;
 }
-
 int parse_stream_entry(const Json& item, float ds, float dn, std::set<std::string>& seen, std::set<FileId>& inodes, PreparedStream& ps, std::string& err) {
     if (!item.is_object() || !item.contains("stream_id") || !item.at("stream_id").is_string() || item.at("stream_id").get<std::string>().empty()) { err = "invalid stream_id"; return 2; }
     ps.stream_id = item.at("stream_id").get<std::string>();
@@ -104,14 +109,12 @@ int parse_stream_entry(const Json& item, float ds, float dn, std::set<std::strin
     if (ps.url.rfind("file:///", 0) == 0 && ps.url.size() > 7) return open_verified_reg(ps.url.substr(7), true, ps.in_fd, inodes, err);
     err = "offline-export only accepts file:/// or synthetic://"; return 2;
 }
-
 int parse_and_preopen(const OfflineExportOpts& opts, PreparedConfig& out, std::set<FileId>& inodes, std::string& err) {
-    ScopedFd cfg_fd;
-    if (int rc = open_verified_reg(opts.config_path, false, cfg_fd, inodes, err); rc != 0) return rc;
+    ScopedFd cfg_fd; if (int rc = open_verified_reg(opts.config_path, false, cfg_fd, inodes, err); rc != 0) return rc;
     std::string txt; if (!read_all_fd(cfg_fd.fd, txt, err)) return 1;
     Json cfg; try { cfg = json_parse(txt); } catch (const std::exception& e) { err = e.what(); return 2; }
     if (!cfg.is_object()) { err = "config must be object"; return 2; }
-    if (cfg.contains("dev") && cfg.at("dev").is_object() && cfg.at("dev").value("raw_tensors", false)) { err = "dev.raw_tensors rejected"; return 2; }
+    if (cfg.contains("dev") && !cfg.at("dev").is_null()) { err = "dev config unsupported in offline-export"; return 2; }
     auto bj = cfg.find("backend");
     if (bj == cfg.end() || !bj->is_object() || !bj->contains("name") || !bj->at("name").is_string() || bj->at("name").get<std::string>().empty()) { err = "missing backend.name"; return 2; }
     out.backend_name = bj->at("name").get<std::string>(); out.backend_json = json_dump(*bj);
@@ -121,15 +124,10 @@ int parse_and_preopen(const OfflineExportOpts& opts, PreparedConfig& out, std::s
     else if (cfg.contains("runtime") && cfg.at("runtime").is_object() && cfg.at("runtime").contains("open_timeout_s") && cfg.at("runtime").at("open_timeout_s").is_number())
         out.open_timeout_s = cfg.at("runtime").at("open_timeout_s").get<double>();
     if (opts.open_timeout_s > 0.0) out.open_timeout_s = opts.open_timeout_s;
-    if (!std::isfinite(out.open_timeout_s) || out.open_timeout_s <= 0.0) { err = "invalid open_timeout_s"; return 2; }
-    auto sj = cfg.find("streams");
-    if (sj == cfg.end() || !sj->is_array() || sj->empty()) { err = "missing streams"; return 2; }
+    if (!std::isfinite(out.open_timeout_s) || out.open_timeout_s <= 0.0 || out.open_timeout_s > kMaxTimeoutS) { err = "invalid open_timeout_s"; return 2; }
+    auto sj = cfg.find("streams"); if (sj == cfg.end() || !sj->is_array() || sj->empty()) { err = "missing streams"; return 2; }
     std::set<std::string> seen;
-    for (const auto& it : *sj) {
-        PreparedStream ps;
-        if (int rc = parse_stream_entry(it, ds, dn, seen, inodes, ps, err); rc != 0) return rc;
-        out.streams.push_back(std::move(ps));
-    }
+    for (const auto& it : *sj) { PreparedStream ps; if (int rc = parse_stream_entry(it, ds, dn, seen, inodes, ps, err); rc != 0) return rc; out.streams.push_back(std::move(ps)); }
     if (auto mp = bj->find("model_path"); mp != bj->end() && !mp->is_null()) {
         if (!mp->is_string() || mp->get<std::string>().empty()) { err = "invalid model_path"; return 2; }
         ScopedFd mfd; if (int rc = open_verified_reg(mp->get<std::string>(), false, mfd, inodes, err); rc != 0) return rc;
@@ -138,7 +136,7 @@ int parse_and_preopen(const OfflineExportOpts& opts, PreparedConfig& out, std::s
             struct stat st{}; bool reg = ::fstat(sfd, &st) == 0 && S_ISREG(st.st_mode); ::close(sfd);
             if (!reg) { err = "model sidecar not regular"; return 2; }
             inodes.insert(FileId{st.st_dev, st.st_ino});
-        } else if (errno != ENOENT) { err = "cannot inspect model sidecar"; return 1; }
+        } else if (errno != ENOENT) return classify_open_fail(sc, errno, err);
     }
     return 0;
 }
@@ -157,8 +155,7 @@ public:
             if (use_poll_) {
                 int tms = 50;
                 if (tail_mode) {
-                    const TimePoint now = ops_.now();
-                    if (now >= tail_dl) { if (off > 0) corrupted_ = true; return false; }
+                    const TimePoint now = ops_.now(); if (now >= tail_dl) { if (off > 0) corrupted_ = true; return false; }
                     int64_t rem = std::chrono::duration_cast<std::chrono::milliseconds>(tail_dl - now).count();
                     tms = static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem)));
                     if (ops_.on_cancel_tail_poll) ops_.on_cancel_tail_poll(tms, tail_dl);
@@ -185,14 +182,12 @@ private:
     }
     int fd_ = -1; bool use_poll_ = false, corrupted_ = false; const OfflineOps& ops_; OfflineStopLatch& latch_;
 };
-
-std::string build_eof_line(const PreparedStream& s, const Backend& b, const OfflineSource& src,
-                           const EffectivePreprocess& eff, int mh, int mw, uint64_t frames,
-                           uint64_t degen, const char* reason, const std::string& err_msg) {
+std::string build_eof_line(const PreparedStream& s, const Backend& b, const OfflineSource& src, const EffectivePreprocess& eff,
+                           int mh, int mw, uint64_t frames, uint64_t degen, const char* reason, const std::string& err_msg) {
     Json prep = {{"color_order", eff.color_order}, {"align", eff.align}, {"pad_value", eff.pad_value},
                  {"model_input_hw", Json::array({mh, mw})}, {"score_threshold", round6(s.score_th)},
                  {"nms_threshold", round6(s.nms_th)}, {"decoder_type", eff.decoder_type}, {"pts_source", src.pts_source()},
-                 {"divide", eff.divide_tag.empty() ? Json(round6(eff.divide)) : Json(eff.divide_tag)}};
+                 {"divide", eff.divide_tag.empty() ? Json(eff.divide) : Json(eff.divide_tag)}};
     Json j = {{"schema", "vb.offline-eof/1"}, {"source", s.url}, {"stream_id", s.stream_id}, {"stream_epoch", s.stream_epoch},
               {"total_frames", frames}, {"degenerate_boxes_dropped", degen}, {"eof_reason", reason}, {"error", err_msg},
               {"frame_completeness", !std::strcmp(reason, "eof") ? "decoded_complete" : "incomplete"},
@@ -201,42 +196,40 @@ std::string build_eof_line(const PreparedStream& s, const Backend& b, const Offl
     if (!eff.model_id.empty()) j["model_id"] = eff.model_id;
     return json_dump(j);
 }
-
 int open_output(const OfflineExportOpts& opts, const OfflineOps& ops, const std::set<FileId>& inodes, OutputHandle& h) {
     h.is_stdout = (opts.out_path == "-");
     if (h.is_stdout) {
         h.fd = (ops.stdout_fd_override >= 0) ? ops.stdout_fd_override : STDOUT_FILENO;
-        struct stat st{};
-        if (::fstat(h.fd, &st) != 0) { std::fprintf(stderr, "offline-export: fstat(stdout) failed\n"); return 1; }
+        struct stat st{}; if (::fstat(h.fd, &st) != 0) { std::fprintf(stderr, "offline-export: fstat(stdout) failed\n"); return 1; }
         if (inodes.count(FileId{st.st_dev, st.st_ino})) { std::fprintf(stderr, "offline-export: stdout hits input\n"); return 2; }
         h.is_reg = S_ISREG(st.st_mode); h.use_poll = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
-        if (h.use_poll) { h.saved_flags = ::fcntl(h.fd, F_GETFL); if (h.saved_flags >= 0 && !(h.saved_flags & O_NONBLOCK)) ::fcntl(h.fd, F_SETFL, h.saved_flags | O_NONBLOCK); }
+        if (h.use_poll) {
+            const int fl = ::fcntl(h.fd, F_GETFL);
+            if (fl < 0) { std::fprintf(stderr, "offline-export: fcntl(F_GETFL): %s\n", std::strerror(errno)); return 1; }
+            if (!(fl & O_NONBLOCK)) {
+                if (::fcntl(h.fd, F_SETFL, fl | O_NONBLOCK) < 0) { std::fprintf(stderr, "offline-export: fcntl(F_SETFL): %s\n", std::strerror(errno)); return 1; }
+                h.saved_flags = fl;
+            }
+        }
         return 0;
     }
     h.fd = ::open(opts.out_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NONBLOCK | O_CLOEXEC, 0644);
-    if (h.fd < 0) {
-        int e = errno; std::fprintf(stderr, "offline-export: cannot create '%s': %s\n", opts.out_path.c_str(), std::strerror(e));
-        return (e == EEXIST || e == EISDIR) ? 2 : 1;
-    }
+    if (h.fd < 0) { int e = errno; std::fprintf(stderr, "offline-export: cannot create '%s': %s\n", opts.out_path.c_str(), std::strerror(e)); return (e == EEXIST || e == EISDIR) ? 2 : 1; }
     h.is_reg = true; return 0;
 }
-
-void run_one_stream(PreparedStream& s, const PreparedConfig& pcfg, Backend& backend, InferenceContext& ctx,
-                    const EffectivePreprocess& eff, int mh, int mw, const OfflineOps& ops,
-                    OfflineStopLatch& latch, CancelableFdWriter& writer) {
-    OfflineSourceSpec spec{s.url, pcfg.backend_name, s.in_fd.release(), mw, mh};
-    std::string err;
+void run_one_stream(PreparedStream& s, const PreparedConfig& pcfg, Backend& backend, InferenceContext& ctx, const EffectivePreprocess& eff,
+                    int mh, int mw, const OfflineOps& ops, OfflineStopLatch& latch, CancelableFdWriter& writer) {
+    OfflineSourceSpec spec{s.url, pcfg.backend_name, s.in_fd.release(), mw, mh}; std::string err;
     auto src = ops.source_factory(spec, err);
     if (!src) { if (spec.in_fd >= 0) ::close(spec.in_fd); latch.latch(StopReason::RunError, err); return; }
     const TimePoint open_dl = ops.now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(pcfg.open_timeout_s));
-    if (!src->open([&] { return latch.poll_stop(open_dl); }, err)) {
+    if (!src->open([&] { return latch.poll_stop(open_dl); }, err) || latch.poll_stop(open_dl)) {
         src->close(); if (latch.reason() == StopReason::None) latch.latch(StopReason::RunError, err.empty() ? "open failed" : err); return;
     }
     uint64_t total_frames = 0, degen = 0; bool stream_eof = false, tail_written = false;
     for (;;) {
         if (latch.poll_stop()) break;
-        OfflineFrame frame;
-        const auto st = src->read(frame, 200, [&] { return latch.poll_stop(); }, err);
+        OfflineFrame frame; const auto st = src->read(frame, 200, [&] { return latch.poll_stop(); }, err);
         if (st == OfflineReadStatus::Timeout) continue;
         if (st == OfflineReadStatus::Cancelled) break;
         if (st == OfflineReadStatus::Eof) { stream_eof = true; break; }
@@ -248,9 +241,7 @@ void run_one_stream(PreparedStream& s, const PreparedConfig& pcfg, Backend& back
         frame = OfflineFrame{};  // release hold before disk write
         if (irc != 0) { latch.latch(StopReason::RunError, err.empty() ? "infer failed" : err); break; }
         std::string line;
-        if (!format_offline_frame_line(s.url, s.stream_id, s.stream_epoch, pidx, pts, ow, oh, mh, mw, res, line, degen, err)) {
-            latch.latch(StopReason::RunError, err); break;
-        }
+        if (!format_offline_frame_line(s.url, s.stream_id, s.stream_epoch, pidx, pts, ow, oh, mh, mw, res, line, degen, err)) { latch.latch(StopReason::RunError, err); break; }
         if (!writer.write_line(line, false)) break;
         ++total_frames;
     }
@@ -266,16 +257,18 @@ void run_one_stream(PreparedStream& s, const PreparedConfig& pcfg, Backend& back
     }
     src->close();
 }
-
 void commit_output(OutputHandle& h, const OfflineOps& ops, OfflineStopLatch& latch) {
     if (!h.is_stdout) {
         latch.poll_stop();
-        if (ops.fsync_fd(h.fd) != 0) latch.latch(StopReason::IoError, std::string("fsync: ") + std::strerror(errno));
+        if (ops.fsync_fd(h.fd) != 0) { int e = errno; std::fprintf(stderr, "offline-export: fsync: %s\n", std::strerror(e)); latch.latch(StopReason::IoError, std::string("fsync: ") + std::strerror(e)); }
         const int crc = ops.close_fd(h.fd), ce = errno; h.fd = -1;
-        if (crc != 0) latch.latch(StopReason::IoError, std::string("close: ") + std::strerror(ce));
+        if (crc != 0) { std::fprintf(stderr, "offline-export: close: %s\n", std::strerror(ce)); latch.latch(StopReason::IoError, std::string("close: ") + std::strerror(ce)); }
         latch.poll_stop(); return;
     }
-    if (h.is_reg) { latch.poll_stop(); if (ops.fsync_fd(h.fd) != 0) latch.latch(StopReason::IoError, std::string("fsync: ") + std::strerror(errno)); }
+    if (h.is_reg) {
+        latch.poll_stop();
+        if (ops.fsync_fd(h.fd) != 0) { int e = errno; std::fprintf(stderr, "offline-export: fsync: %s\n", std::strerror(e)); latch.latch(StopReason::IoError, std::string("fsync: ") + std::strerror(e)); }
+    }
     latch.poll_stop();
 }
 }  // namespace
@@ -286,31 +279,22 @@ OfflineStopLatch::OfflineStopLatch(std::function<TimePoint()> now_fn, std::funct
     : now_(std::move(now_fn)), poll_sig_(std::move(sig_fn)), global_deadline_(global_dl) {}
 bool OfflineStopLatch::poll_stop(std::optional<TimePoint> open_dl) {
     if (reason_ != StopReason::None) return true;
-    if (int sig = poll_sig_ ? poll_sig_() : 0; sig == SIGINT || sig == SIGTERM) {
-        latch(sig == SIGINT ? StopReason::SignalInt : StopReason::SignalTerm, sig == SIGINT ? "SIGINT" : "SIGTERM"); return true;
-    }
-    const TimePoint now = now_();
-    const bool gh = global_deadline_ && now >= *global_deadline_, oh = open_dl && now >= *open_dl;
+    if (int sig = poll_sig_ ? poll_sig_() : 0; sig == SIGINT || sig == SIGTERM) { latch(sig == SIGINT ? StopReason::SignalInt : StopReason::SignalTerm, sig == SIGINT ? "SIGINT" : "SIGTERM"); return true; }
+    const TimePoint now = now_(); const bool gh = global_deadline_ && now >= *global_deadline_, oh = open_dl && now >= *open_dl;
     if (gh && oh) { latch(*open_dl < *global_deadline_ ? StopReason::OpenTimeout : StopReason::Timeout, "timeout"); return true; }
     if (gh) { latch(StopReason::Timeout, "global timeout"); return true; }
     if (oh) { latch(StopReason::OpenTimeout, "open timeout"); return true; }
     return false;
 }
 void OfflineStopLatch::latch(StopReason r, const std::string& msg) { if (reason_ == StopReason::None && r != StopReason::None) { reason_ = r; error_ = msg; } }
-int64_t OfflineStopLatch::remaining_global_ms() const {
-    return global_deadline_ ? std::chrono::duration_cast<std::chrono::milliseconds>(*global_deadline_ - now_()).count() : 50;
-}
-
-bool format_offline_frame_line(const std::string& source_url, const std::string& stream_id, int64_t stream_epoch,
-                               uint64_t pidx, int64_t pts_ns, int32_t src_w, int32_t src_h, int mh, int mw,
-                               const DetectionResult& res, std::string& out_line, uint64_t& degen, std::string& err) {
+int64_t OfflineStopLatch::remaining_global_ms() const { return global_deadline_ ? std::chrono::duration_cast<std::chrono::milliseconds>(*global_deadline_ - now_()).count() : 50; }
+bool format_offline_frame_line(const std::string& source_url, const std::string& stream_id, int64_t stream_epoch, uint64_t pidx,
+                               int64_t pts_ns, int32_t src_w, int32_t src_h, int mh, int mw, const DetectionResult& res,
+                               std::string& out_line, uint64_t& degen, std::string& err) {
     if (!std::isfinite(res.inference_ms) || res.inference_ms < 0.0f || src_w <= 0 || src_h <= 0 || mh <= 0 || mw <= 0 ||
         !std::isfinite(res.geom.scale) || !(res.geom.scale > 0.0f) ||
-        !std::isfinite(res.geom.pad_x) || res.geom.pad_x < 0.0f || !std::isfinite(res.geom.pad_y) || res.geom.pad_y < 0.0f) {
-        err = "invalid frame/geometry metadata"; return false;
-    }
-    const InvGeom ig(res.geom);
-    Json dets = Json::array();
+        !std::isfinite(res.geom.pad_x) || res.geom.pad_x < 0.0f || !std::isfinite(res.geom.pad_y) || res.geom.pad_y < 0.0f) { err = "invalid frame/geometry metadata"; return false; }
+    const InvGeom ig(res.geom); Json dets = Json::array();
     for (const Detection& d : res.dets) {
         if (!std::isfinite(d.cx) || !std::isfinite(d.cy) || !std::isfinite(d.w) || !std::isfinite(d.h) ||
             !std::isfinite(d.score) || d.class_id < 0 || d.score < 0.0f || d.score > 1.0f) { err = "invalid detection"; return false; }
@@ -340,32 +324,32 @@ bool format_offline_frame_line(const std::string& source_url, const std::string&
               {"inference_ms", round6(res.inference_ms)}, {"detections", std::move(dets)}};
     out_line = json_dump(j); return true;
 }
-
 int run_offline_export(const OfflineExportOpts& opts, const OfflineOps* custom_ops) {
     const OfflineOps ops = resolve_ops(custom_ops);
     if (!ops.skip_sigmask) {
         const sigset_t s = stop_sigset();
-        if (int rc = ops.sigmask_fn(SIG_BLOCK, &s, nullptr); rc != 0) {
-            std::fprintf(stderr, "offline-export: pthread_sigmask failed: %s\n", std::strerror(rc)); return 1;
-        }
+        if (int rc = ops.sigmask_fn(SIG_BLOCK, &s, nullptr); rc != 0) { std::fprintf(stderr, "offline-export: pthread_sigmask: %s\n", std::strerror(rc)); return 1; }
     }
     std::optional<TimePoint> global_dl;
-    if (opts.max_seconds > 0.0)
+    if (opts.max_seconds != 0.0) {
+        if (!std::isfinite(opts.max_seconds) || opts.max_seconds < 0.0 || opts.max_seconds > kMaxTimeoutS) { std::fprintf(stderr, "offline-export: invalid max_seconds\n"); return 2; }
         global_dl = ops.now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(opts.max_seconds));
+    }
     OfflineStopLatch latch(ops.now, ops.poll_signal, global_dl);
     PreparedConfig pcfg; std::set<FileId> inodes; std::string err;
     if (int rc = parse_and_preopen(opts, pcfg, inodes, err); rc != 0) { std::fprintf(stderr, "offline-export: %s\n", err.c_str()); return rc; }
-    OutputHandle out; if (int rc = open_output(opts, ops, inodes, out); rc != 0) return rc;
+    EffectivePreprocess eff;
+    if (!inspect_effective_preprocess(pcfg.backend_name, pcfg.backend_json, eff, err)) { std::fprintf(stderr, "offline-export: %s\n", err.c_str()); return 2; }
+    OutputHandle out; out.close_fn = ops.close_fd;
+    if (int rc = open_output(opts, ops, inodes, out); rc != 0) return rc;
     auto bail = [&]() -> int {
-        if (!out.is_stdout && out.fd >= 0) { ops.close_fd(out.fd); out.fd = -1; }
-        if (out.is_stdout && out.saved_flags >= 0) ::fcntl(out.fd, F_SETFL, out.saved_flags);
+        out.cleanup();
+        if (!latch.error().empty()) std::fprintf(stderr, "offline-export: %s\n", latch.error().c_str());
         std::fprintf(stderr, out.is_stdout ? "uncommitted partial output on stdout; non-zero exit\n"
                                            : "uncommitted partial output left at %s; non-zero exit\n", opts.out_path.c_str());
         return stop_reason_exit_code(latch.reason());
     };
     if (latch.poll_stop()) return bail();
-    EffectivePreprocess eff;
-    if (!inspect_effective_preprocess(pcfg.backend_name, pcfg.backend_json, eff, err)) { latch.latch(StopReason::RunError, err); return bail(); }
     auto backend = ops.backend_factory(pcfg.backend_name, pcfg.backend_json, err);
     if (!backend) { latch.latch(StopReason::RunError, err); return bail(); }
     auto ctx = backend->create_context(0, err);
@@ -375,7 +359,6 @@ int run_offline_export(const OfflineExportOpts& opts, const OfflineOps* custom_o
     if (latch.reason() != StopReason::None) return bail();
     commit_output(out, ops, latch);
     if (latch.reason() != StopReason::None) return bail();
-    if (out.is_stdout && out.saved_flags >= 0) ::fcntl(out.fd, F_SETFL, out.saved_flags);
     return 0;
 }
 }  // namespace vb

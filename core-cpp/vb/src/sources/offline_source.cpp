@@ -17,15 +17,21 @@ std::unique_ptr<OfflineSource> make_cpu_offline(const OfflineSourceSpec& s, std:
     err = "cpu offline file:// requires VB_WITH_GST=ON"; return nullptr;
 #endif
 }
-bool syn_prep(const std::string& json, EffectivePreprocess& out, std::string&) {
+bool syn_prep(const std::string& json, EffectivePreprocess& out, std::string& err) {
     out = EffectivePreprocess{}; out.decoder_type = "synthetic"; out.model_id = "synthetic"; out.model_sha256_null = true;
     try {
         if (!json.empty()) {
             Json j = json_parse(json);
-            if (auto d = j.find("decoder"); d != j.end() && d->is_object()) out.decoder_type = d->value("type", std::string("synthetic"));
+            if (auto d = j.find("decoder"); d != j.end() && !d->is_null()) {
+                if (!d->is_object()) { err = "decoder must be object"; return false; }
+                if (auto t = d->find("type"); t != d->end() && !t->is_null()) {
+                    if (!t->is_string()) { err = "decoder.type must be string"; return false; }
+                    out.decoder_type = t->get<std::string>();
+                }
+            }
         }
-    } catch (...) {}
-    return true;
+        return true;
+    } catch (const std::exception& e) { err = e.what(); return false; }
 }
 const bool kReg = [] {
     register_offline_source("synthetic", &make_synthetic_offline_source);
