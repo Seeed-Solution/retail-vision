@@ -38,10 +38,32 @@
 #include "vb/backend.h"
 #include "vb/json.h"
 #include "vb/runtime.h"
+#if defined(VB_HAVE_JPEG)
+#include <turbojpeg.h>
+#endif
 
 using namespace vb;
 
 namespace {
+
+#if defined(VB_HAVE_JPEG)
+double decode_jpeg_mean_luma(const std::vector<uint8_t>& jpg) {
+    CHECK(!jpg.empty());
+    tjhandle dec = tjInitDecompress();
+    CHECK(dec != nullptr);
+    int w = 0, h = 0, subsamp = 0, cs = 0;
+    CHECK(tjDecompressHeader3(dec, jpg.data(), static_cast<unsigned long>(jpg.size()),
+                              &w, &h, &subsamp, &cs) == 0);
+    CHECK(w > 0 && h > 0);
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    CHECK(tjDecompress2(dec, jpg.data(), static_cast<unsigned long>(jpg.size()),
+                        rgb.data(), w, 0, h, TJPF_RGB, 0) == 0);
+    tjDestroy(dec);
+    double sum = 0.0;
+    for (uint8_t v : rgb) sum += static_cast<double>(v);
+    return sum / static_cast<double>(rgb.size());
+}
+#endif
 
 // ---- capture sink: keeps every wire record the runtime emits --------------
 
@@ -86,6 +108,38 @@ struct Capture {
             if (j.value("op", std::string()) == op) out.push_back(j);
         }
         return out;
+    }
+    std::vector<Json> snapshots() {
+        std::lock_guard<std::mutex> lk(mu);
+        std::vector<Json> out;
+        for (auto& r : recs) {
+            if (r.magic != "VBS1" || r.bytes.size() < 12) continue;
+            uint32_t mlen = 0;
+            std::memcpy(&mlen, r.bytes.data() + 8, 4);
+            if (12 + mlen > r.bytes.size()) continue;
+            out.push_back(json_parse(std::string(r.bytes.begin() + 12, r.bytes.begin() + 12 + mlen)));
+        }
+        return out;
+    }
+    std::vector<std::vector<uint8_t>> snapshot_jpegs() {
+        std::lock_guard<std::mutex> lk(mu);
+        std::vector<std::vector<uint8_t>> out;
+        for (auto& r : recs) {
+            if (r.magic != "VBS1" || r.bytes.size() < 12) continue;
+            uint32_t mlen = 0;
+            std::memcpy(&mlen, r.bytes.data() + 8, 4);
+            if (12 + mlen >= r.bytes.size()) continue;
+            out.emplace_back(r.bytes.begin() + 12 + mlen, r.bytes.end());
+        }
+        return out;
+    }
+    // Returns index of first matching record in actual Writer output order, or -1.
+    int find_rec_index(const std::function<bool(const Rec&)>& pred, size_t start = 0) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = start; i < recs.size(); ++i) {
+            if (pred(recs[i])) return static_cast<int>(i);
+        }
+        return -1;
     }
     Json reply_for(const std::string& req) {
         for (auto& j : control("reply"))
@@ -1527,9 +1581,16 @@ int main(int argc, char** argv) {
                                         [&] { return gate->in_close; }));
             }
             // While op_remove is blocked inside close(), streams_mu_ must be
-            // unlocked (stream(1) returns immediately) AND index 0 still held!
+            // unlocked (stream(1) returns immediately) AND index 0 detached
+            // from streams_ while reserved in removing_indices_ against reuse.
             CHECK(rt.stream(1) != nullptr);
-            CHECK(rt.stream(0) != nullptr);
+            CHECK(rt.stream(0) == nullptr);
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "g-reuse0"},
+                {"stream", {{"index", 0}, {"id", "reuse0"}, {"url", "synthetic://?w=64&h=48&fps=20"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("g-reuse0").is_null(); }, 1000));
+            CHECK(!cap.reply_for("g-reuse0").value("ok", true));
             {
                 std::lock_guard<std::mutex> lk(gate->mu);
                 gate->allow_close = true;
@@ -1697,6 +1758,834 @@ int main(int argc, char** argv) {
             w.stop();
         }
         std::printf("non-blocking op_remove + slow open cancel: OK\n");
+    }
+
+    // ---- W1-1c M07 / M1 / M2 / M3 / m04 regression suite ----
+    {
+        auto make_rgb_frame = [](uint64_t seq, uint8_t fill = 0x40) {
+            auto pix = std::make_shared<std::vector<uint8_t>>(64 * 48 * 3, fill);
+            FrameBuf f;
+            f.seq = seq; f.w = 64; f.h = 48; f.stride = 64 * 3;
+            f.fmt = PixFmt::RGB888; f.mem = Mem::Host;
+            f.host = pix->data(); f.full_host = f.host;
+            f.full_stride = f.stride; f.full_w = 64; f.full_h = 48;
+            f.t_mono_s = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now().time_since_epoch()).count();
+            f.hold = pix;
+            return f;
+        };
+
+        // 0. M1: Controlled file:// first-frame read MUST reuse original add deadline.
+        //    (a) slow open (160ms) + slow first frame (160ms) > open_timeout_s (0.25s)
+        //        -> add fails, never registers, never emits running.
+        //    (b) slow open (120ms) + timely first frame (60ms) < open_timeout_s (0.50s)
+        //        -> add succeeds, registers, emits running.
+        for (bool should_succeed : {false, true}) {
+            struct SlowFirstSource : public FrameSource {
+                int open_ms, first_ms;
+                uint64_t seq = 0;
+                SlowFirstSource(int om, int fm) : open_ms(om), first_ms(fm) {}
+                bool open(std::string&) override {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(open_ms));
+                    return !is_shutdown();
+                }
+                int read(FrameBuf& out, int timeout_ms) override {
+                    if (seq == 0) {
+                        const int wait_ms = std::min(first_ms, std::max(1, timeout_ms));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+                        first_ms -= wait_ms;
+                        if (first_ms > 0) return kReadTimeout;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    }
+                    auto pix = std::make_shared<std::vector<uint8_t>>(64 * 48 * 3, 0x33);
+                    out.seq = seq++; out.w = 64; out.h = 48; out.stride = 64 * 3;
+                    out.fmt = PixFmt::RGB888; out.mem = Mem::Host;
+                    out.host = pix->data(); out.full_host = out.host;
+                    out.full_stride = out.stride; out.full_w = 64; out.full_h = 48;
+                    out.t_mono_s = 1.0 + static_cast<double>(out.seq) * 0.01;
+                    out.hold = pix;
+                    return kReadFrame;
+                }
+                void close() override {}
+                const char* decode_path() const override { return "slow_first"; }
+            };
+            struct SlowFirstBackend : public Backend {
+                int om, fm;
+                std::unique_ptr<Backend> del;
+                SlowFirstBackend(int o, int f) : om(o), fm(f) {
+                    std::string e; del = create_backend("synthetic", "{}", e);
+                }
+                const char* name() const override { return "slow_first"; }
+                Caps caps() const override { Caps c = del->caps(); c.file_source = true; return c; }
+                std::pair<int, int> model_hw() const override { return del->model_hw(); }
+                std::string model_sha256() const override { return "slow_first"; }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+                    return std::make_unique<SlowFirstSource>(om, fm);
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return del->create_context(i, e);
+                }
+            };
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "slow_first";
+            cfg.open_timeout_s = should_succeed ? 0.50 : 0.25;
+            Runtime rt(std::make_unique<SlowFirstBackend>(
+                           should_succeed ? 120 : 160, should_succeed ? 60 : 160), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1-add"},
+                {"stream", {{"index", 0}, {"id", "f0"}, {"url", "file:///virtual/m1.mp4"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m1-add").is_null(); }, 2500));
+            if (!should_succeed) {
+                CHECK(!cap.reply_for("m1-add").value("ok", true));
+                CHECK(rt.stream(0) == nullptr);
+                CHECK(!cap.has_control("stream_state", "state", "running"));
+            } else {
+                CHECK(cap.reply_for("m1-add").value("ok", false));
+                CHECK(rt.stream(0) != nullptr);
+                CHECK(wait_until([&] { return cap.has_control("stream_state", "state", "running"); }, 2000));
+            }
+            rt.stop();
+            w.stop();
+        }
+
+        // 1. M2: Deterministic shutdown-return barrier + open/join counters on real
+        //    SyntheticSource(open_delay_ms=2000) wrapper (zero sleep guesswork).
+        {
+            struct TrackedSyntheticSource : public FrameSource {
+                std::unique_ptr<FrameSource> inner;
+                std::atomic<int>* open_calls;
+                std::mutex* smu;
+                std::condition_variable* scv;
+                bool* shutdown_done;
+                TrackedSyntheticSource(std::unique_ptr<FrameSource> in, std::atomic<int>* oc,
+                                       std::mutex* m, std::condition_variable* c, bool* sd)
+                    : inner(std::move(in)), open_calls(oc), smu(m), scv(c), shutdown_done(sd) {}
+                bool open(std::string& e) override {
+                    open_calls->fetch_add(1, std::memory_order_acq_rel);
+                    return inner->open(e);
+                }
+                bool open_until(double dl, std::string& e, bool* nr = nullptr) override {
+                    if (is_shutdown()) {
+                        if (nr) *nr = true;
+                        e = "source shut down";
+                        return false;
+                    }
+                    open_calls->fetch_add(1, std::memory_order_acq_rel);
+                    return inner->open_until(dl, e, nr);
+                }
+                int read(FrameBuf& out, int ms) override { return inner->read(out, ms); }
+                void close() override { inner->close(); }
+                void shutdown() override {
+                    FrameSource::shutdown();
+                    inner->shutdown();
+                    {
+                        std::lock_guard<std::mutex> lk(*smu);
+                        *shutdown_done = true;
+                    }
+                    scv->notify_all();
+                }
+                const char* decode_path() const override { return inner->decode_path(); }
+            };
+            struct TrackedSynBackend : public Backend {
+                std::unique_ptr<Backend> del;
+                std::atomic<int>* open_calls;
+                std::mutex* smu;
+                std::condition_variable* scv;
+                bool* shutdown_done;
+                TrackedSynBackend(std::atomic<int>* oc, std::mutex* m,
+                                  std::condition_variable* c, bool* sd)
+                    : open_calls(oc), smu(m), scv(c), shutdown_done(sd) {
+                    std::string e;
+                    del = create_backend("synthetic", R"({"name":"synthetic","infer_ms":0})", e);
+                }
+                const char* name() const override { return "synthetic"; }
+                Caps caps() const override { return del->caps(); }
+                std::pair<int, int> model_hw() const override { return del->model_hw(); }
+                std::string model_sha256() const override { return del->model_sha256(); }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec& sp, std::string& e) override {
+                    auto in = del->create_source(sp, e);
+                    if (!in) return nullptr;
+                    return std::make_unique<TrackedSyntheticSource>(
+                        std::move(in), open_calls, smu, scv, shutdown_done);
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return del->create_context(i, e);
+                }
+            };
+
+            std::atomic<int> open_calls{0}, join_count{0};
+            std::mutex bmu;
+            std::condition_variable bcv;
+            bool at_barrier = false, shutdown_done = false, release_barrier = false;
+
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.open_timeout_s = 4.0;
+            cfg.reconnect_delay_s = 0.0;
+            Runtime rt(std::make_unique<TrackedSynBackend>(
+                           &open_calls, &bmu, &bcv, &shutdown_done), cfg, w);
+            rt.on_source_joined_hook = [&](uint32_t) { join_count.fetch_add(1); };
+            rt.on_reopen_before_open_hook = [&](uint32_t) {
+                std::unique_lock<std::mutex> lk(bmu);
+                at_barrier = true;
+                bcv.notify_all();
+                bcv.wait(lk, [&] { return release_barrier; });
+            };
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m2-syn-add"},
+                {"stream", {{"index", 0}, {"id", "syn0"},
+                            {"url", "synthetic://?w=64&h=48&fps=50&open_delay_ms=2000&fail_at_seq=1"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m2-syn-add").is_null(); }, 5000));
+            CHECK(cap.reply_for("m2-syn-add").value("ok", false));
+            CHECK(open_calls.load() == 1);
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(3000), [&] { return at_barrier; }));
+            }
+            std::thread remover([&] {
+                rt.handle_line(Json{{"op", "remove"}, {"req", "m2-syn-rm"}, {"stream_index", 0}});
+            });
+            // Deterministic barrier: wait until shutdown() has actually returned!
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return shutdown_done; }));
+                release_barrier = true;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            bcv.notify_all();
+            remover.join();
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0).count();
+            CHECK(dt_ms < 400);
+            CHECK(open_calls.load() == 1);  // NEVER entered SyntheticSource::open() after shutdown
+            CHECK(join_count.load() == 1);  // joined exactly once
+            CHECK(wait_until([&] { return !cap.reply_for("m2-syn-rm").is_null(); }, 1000));
+            CHECK(cap.reply_for("m2-syn-rm").value("ok", false));
+            rt.stop();
+            CHECK(join_count.load() == 1);
+            w.stop();
+        }
+
+        // 2. M3a (normal remove): removing_indices_ rejects concurrent add/dup remove,
+        //    and actual Writer record stream obeys strict order:
+        //    old stream_state=stopped < remove ok reply < re-add ok reply < gen-2 VBR1 frame.
+        {
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            Runtime rt(std::move(b), cfg, w);
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m3a-add0"},
+                {"stream", {{"index", 0}, {"id", "s0"}, {"url", "synthetic://?w=64&h=48&fps=30"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m3a-add0").is_null(); }, 2000));
+            CHECK(cap.reply_for("m3a-add0").value("ok", false));
+
+            std::mutex bmu; std::condition_variable bcv;
+            bool paused = false, go = false;
+            rt.on_remove_before_stopped_hook = [&](uint32_t) {
+                std::unique_lock<std::mutex> lk(bmu);
+                paused = true;
+                bcv.notify_all();
+                bcv.wait(lk, [&] { return go; });
+            };
+            std::thread rm([&] {
+                rt.handle_line(Json{{"op", "remove"}, {"req", "m3a-rm0"}, {"stream_index", 0}});
+            });
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return paused; }));
+            }
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m3a-add-blocked"},
+                {"stream", {{"index", 0}, {"id", "s0-new"}, {"url", "synthetic://?w=64&h=48&fps=30"}}},
+            });
+            rt.handle_line(Json{{"op", "remove"}, {"req", "m3a-rm-dup"}, {"stream_index", 0}});
+            rt.handle_line(Json{{"op", "remove"}, {"req", "m3a-rm-99"}, {"stream_index", 99}});
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m3a-add-still-blocked"},
+                {"stream", {{"index", 0}, {"id", "s0-new2"}, {"url", "synthetic://?w=64&h=48&fps=30"}}},
+            });
+            CHECK(wait_until([&] {
+                return !cap.reply_for("m3a-add-blocked").is_null() &&
+                       !cap.reply_for("m3a-rm-dup").is_null() &&
+                       !cap.reply_for("m3a-rm-99").is_null() &&
+                       !cap.reply_for("m3a-add-still-blocked").is_null();
+            }, 2000));
+            CHECK(!cap.reply_for("m3a-add-blocked").value("ok", true));
+            CHECK(!cap.reply_for("m3a-rm-dup").value("ok", true));
+            CHECK(!cap.reply_for("m3a-rm-99").value("ok", true));
+            CHECK(!cap.reply_for("m3a-add-still-blocked").value("ok", true));
+
+            { std::lock_guard<std::mutex> lk(bmu); go = true; }
+            bcv.notify_all();
+            rm.join();
+            CHECK(wait_until([&] { return !cap.reply_for("m3a-rm0").is_null(); }, 1000));
+            CHECK(cap.reply_for("m3a-rm0").value("ok", false));
+
+            rt.on_remove_before_stopped_hook = nullptr;
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m3a-readd"},
+                {"stream", {{"index", 0}, {"id", "s0-gen2"}, {"url", "synthetic://?w=64&h=48&fps=30"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m3a-readd").is_null(); }, 2000));
+            CHECK(cap.reply_for("m3a-readd").value("ok", false));
+            const int idx_stopped = cap.find_rec_index([](const Rec& r) {
+                if (r.magic != "VBC1") return false;
+                auto j = json_parse(std::string(r.bytes.begin() + 8, r.bytes.end()));
+                return j.value("op", std::string()) == "stream_state" &&
+                       j.value("stream_index", -1) == 0 &&
+                       j.value("state", std::string()) == "stopped";
+            });
+            const int idx_rm_reply = cap.find_rec_index([](const Rec& r) {
+                if (r.magic != "VBC1") return false;
+                auto j = json_parse(std::string(r.bytes.begin() + 8, r.bytes.end()));
+                return j.value("op", std::string()) == "reply" &&
+                       j.value("req", std::string()) == "m3a-rm0" && j.value("ok", false);
+            });
+            const int idx_readd_reply = cap.find_rec_index([](const Rec& r) {
+                if (r.magic != "VBC1") return false;
+                auto j = json_parse(std::string(r.bytes.begin() + 8, r.bytes.end()));
+                return j.value("op", std::string()) == "reply" &&
+                       j.value("req", std::string()) == "m3a-readd" && j.value("ok", false);
+            });
+            CHECK(idx_stopped >= 0 && idx_rm_reply > idx_stopped && idx_readd_reply > idx_rm_reply);
+            // Wait for at least one gen-2 VBR1 frame, then scan the FULL interval
+            // starting at idx_stopped + 1 so no premature gen-2 running/VBR1 record
+            // before remove's ok:true reply can be skipped (R2 Minor).
+            CHECK(wait_until([&] {
+                return cap.find_rec_index([](const Rec& r) {
+                    return r.magic == "VBR1" && r.stream_index == 0;
+                }, static_cast<size_t>(idx_stopped + 1)) > idx_stopped;
+            }, 2000));
+            const int first_gen2_idx = cap.find_rec_index([](const Rec& r) {
+                if (r.magic == "VBR1" && r.stream_index == 0) return true;
+                if (r.magic == "VBC1") {
+                    auto j = json_parse(std::string(r.bytes.begin() + 8, r.bytes.end()));
+                    return j.value("op", std::string()) == "stream_state" &&
+                           j.value("stream_index", -1) == 0 &&
+                           j.value("state", std::string()) == "running";
+                }
+                return false;
+            }, static_cast<size_t>(idx_stopped + 1));
+            CHECK(first_gen2_idx > idx_rm_reply);
+            rt.stop();
+            w.stop();
+        }
+
+        // 3. M3b (M2 deterministic concurrency): controllable blocking sink +
+        //    push_event() filling events_queued_ to real backpressure, explicit
+        //    stop() wait-point hook (active_removes_ == 0), takeover failure reply
+        //    emitted outside streams_mu_ (verified by calling rt.stream(0) inside
+        //    on_reply_record), and exact single join across both phases.
+        for (int phase = 0; phase < 2; ++phase) {
+            WriterConfig wcfg;
+            wcfg.event_backpressure_limit = 4;
+            wcfg.stop_flush_ms = 80;
+            Writer w(wcfg);
+            std::mutex smu; std::condition_variable scv;
+            bool block_sink = false, sink_blocked = false, release_sink = false;
+            w.start([&](const uint8_t*, size_t) {
+                std::unique_lock<std::mutex> lk(smu);
+                if (block_sink && !release_sink) {
+                    sink_blocked = true;
+                    scv.notify_all();
+                    scv.wait(lk, [&] { return release_sink; });
+                }
+            });
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            Runtime rt(std::move(b), cfg, w);
+            std::atomic<int> join_count{0};
+            std::atomic<bool> added_ok{false}, rm_reply_seen{false}, rm_reply_ok{false};
+            std::atomic<bool> stopped_seen{false}, streams_mu_free_in_reply{false};
+            rt.on_source_joined_hook = [&](uint32_t) { join_count.fetch_add(1); };
+            rt.on_reply_record = [&](const Json& j) {
+                const std::string op = j.value("op", std::string());
+                if (op == "reply" && j.value("req", std::string()) == "m3b-add" && j.value("ok", false))
+                    added_ok = true;
+                if (op == "stream_state" && j.value("state", std::string()) == "stopped")
+                    stopped_seen = true;
+                if (op == "reply" && j.value("req", std::string()) == "m3b-rm") {
+                    // Must NOT hold streams_mu_ when invoking on_reply_record / reply!
+                    (void)rt.stream(0);
+                    streams_mu_free_in_reply = true;
+                    rm_reply_ok = j.value("ok", false);
+                    rm_reply_seen = true;
+                }
+            };
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m3b-add"},
+                {"stream", {{"index", 0}, {"id", "s0"}, {"url", "synthetic://?w=64&h=48&fps=30"}}},
+            });
+            CHECK(wait_until([&] { return added_ok.load(); }, 2000));
+
+            std::mutex bmu; std::condition_variable bcv;
+            bool hit = false, release_rm = false, stop_at_wait = false;
+            auto hook = [&](uint32_t) {
+                std::unique_lock<std::mutex> lk(bmu);
+                hit = true;
+                bcv.notify_all();
+                bcv.wait(lk, [&] { return release_rm; });
+            };
+            if (phase == 0) rt.on_remove_phase1_hook = hook;
+            else rt.on_remove_before_stopped_hook = hook;
+            rt.on_stop_waiting_removes_hook = [&] {
+                std::lock_guard<std::mutex> lk(bmu);
+                stop_at_wait = true;
+                bcv.notify_all();
+            };
+
+            std::thread rm([&] {
+                rt.handle_line(Json{{"op", "remove"}, {"req", "m3b-rm"}, {"stream_index", 0}});
+            });
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return hit; }));
+            }
+
+            // Block the Writer sink and fill events_queued_ via push_event() to
+            // prove real event backpressure.
+            { std::lock_guard<std::mutex> lk(smu); block_sink = true; }
+            std::vector<uint8_t> ev;
+            wire_encode_json_record("VBC1", R"({"op":"stats"})", ev);
+            w.push_event(ev);  // triggers sink_blocked
+            {
+                std::unique_lock<std::mutex> lk(smu);
+                CHECK(scv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return sink_blocked; }));
+            }
+            // Push 4 more events to fill events_queued_ == event_backpressure_limit (4).
+            for (int i = 0; i < 4; ++i) w.push_event(ev);
+            // Prove 5th push_event blocks on real backpressure until Writer drains/stops.
+            std::atomic<bool> bp_pusher_done{false};
+            std::thread bp_pusher([&] { w.push_event(ev); bp_pusher_done = true; });
+            CHECK(wait_until([&] { return w.event_backpressure() > 0; }, 2000));
+            CHECK(!bp_pusher_done.load());
+
+            std::atomic<bool> stop_done{false};
+            std::thread stopper([&] { rt.stop(); stop_done = true; });
+            // Deterministic barrier: stop() MUST reach active_removes_ wait point and NOT return!
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return stop_at_wait; }));
+            }
+            CHECK(!stop_done.load());
+            // Release sink while stop() is still waiting on op_remove, OR keep sink
+            // blocked until stop() finishes: test w.stop() discards cleanly in phase 1
+            // and both push_event calls return cleanly once sink/stop releases.
+            {
+                std::lock_guard<std::mutex> lk(smu);
+                release_sink = true;
+            }
+            scv.notify_all();
+            bp_pusher.join();
+            CHECK(bp_pusher_done.load());
+            CHECK(!stop_done.load());  // STILL blocked in stop() on active_removes_ == 1!
+
+            { std::lock_guard<std::mutex> lk(bmu); release_rm = true; }
+            bcv.notify_all();
+            rm.join();
+            stopper.join();
+            CHECK(stop_done.load());
+            CHECK(join_count.load() == 1);  // exact single join across both phases!
+            CHECK(rm_reply_seen.load() && streams_mu_free_in_reply.load());
+            if (phase == 0) {
+                CHECK(!rm_reply_ok.load());  // taken over by stop()
+            } else {
+                CHECK(stopped_seen.load() && rm_reply_ok.load());
+            }
+            w.stop();
+        }
+
+        // 4. Exact raw VBC1 counts (4 failures -> 2 reconnecting + 1 error;
+        //    recovery + EOF loops -> 1 more running).
+        {
+            struct FailureThenLoopSource : public FrameSource {
+                int phase = 0, failures_done = 0, loop_frames = 0;
+                uint64_t seq = 0;
+                std::atomic<int> total_frames{0}, total_eofs{0};
+                bool open(std::string& e) override {
+                    if (phase == 1 && failures_done < 3) {
+                        ++failures_done; e = "reopen err"; return false;
+                    }
+                    if (phase == 1) phase = 2;
+                    loop_frames = 0;
+                    return true;
+                }
+                int read(FrameBuf& out, int) override {
+                    if (phase == 0 && seq == 1) { phase = 1; return kReadError; }
+                    if (phase == 2 && loop_frames >= 3) { total_eofs.fetch_add(1); return kReadEof; }
+                    if (total_frames.load() >= 12) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        return kReadTimeout;
+                    }
+                    ++loop_frames;
+                    auto pix = std::make_shared<std::vector<uint8_t>>(64 * 48 * 3, static_cast<uint8_t>(seq & 0xff));
+                    out.seq = seq++; total_frames.fetch_add(1);
+                    out.w = 64; out.h = 48; out.stride = 64 * 3;
+                    out.fmt = PixFmt::RGB888; out.mem = Mem::Host;
+                    out.host = pix->data(); out.full_host = out.host;
+                    out.full_stride = out.stride; out.full_w = 64; out.full_h = 48;
+                    out.t_mono_s = 1.0 + static_cast<double>(out.seq) * 0.01;
+                    out.hold = pix;
+                    return kReadFrame;
+                }
+                void close() override {}
+                const char* decode_path() const override { return "fl"; }
+            };
+            struct FLBackend : public Backend {
+                std::unique_ptr<Backend> del_;
+                FailureThenLoopSource* src_ = nullptr;
+                FLBackend() { std::string e; del_ = create_backend("synthetic", "{}", e); }
+                const char* name() const override { return "fl"; }
+                Caps caps() const override { Caps c = del_->caps(); c.file_source = true; return c; }
+                std::pair<int, int> model_hw() const override { return del_->model_hw(); }
+                std::string model_sha256() const override { return "fl"; }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+                    auto s = std::make_unique<FailureThenLoopSource>();
+                    src_ = s.get();
+                    return s;
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return del_->create_context(i, e);
+                }
+            };
+            auto flb = std::make_unique<FLBackend>();
+            auto* flb_raw = flb.get();
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "fl"; cfg.open_timeout_s = 2.0; cfg.reconnect_delay_s = 0.01;
+            Runtime rt(std::move(flb), cfg, w);
+            std::string err; CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "vbc1-add"},
+                {"stream", {{"index", 0}, {"id", "f0"}, {"url", "file:///virtual/clip.mp4"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("vbc1-add").is_null(); }, 2000));
+            CHECK(cap.reply_for("vbc1-add").value("ok", false));
+            CHECK(wait_until([&] {
+                return flb_raw->src_ && flb_raw->src_->total_frames.load() >= 10 &&
+                       flb_raw->src_->total_eofs.load() >= 2;
+            }, 3000));
+            rt.stop(); w.stop();
+            int n_reconn = 0, n_err = 0, n_run = 0;
+            for (const auto& j : cap.control("stream_state")) {
+                const std::string st = j.value("state", std::string());
+                if (st == "reconnecting") ++n_reconn;
+                else if (st == "error") ++n_err;
+                else if (st == "running") ++n_run;
+            }
+            CHECK(n_reconn == 2 && n_err == 1 && n_run == 2);
+        }
+
+        // 4b. M3 / R2-M2: Same-clock >5s live vs file stall comparison using
+        //     independent shared_ptr<StallProbe> (zero post-stop raw-pointer UAF)
+        //     and explicit monotonic elapsed-time assertions (>5.0s on both streams).
+        {
+            auto mono_s = []() {
+                return std::chrono::duration<double>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
+            };
+            struct StallProbe {
+                std::atomic<int> opens{0}, frames_sent{0};
+                std::atomic<bool> resume_live{false};
+                std::mutex tmu;
+                double stall_start_s = 0.0;
+                double stall_end_s = 0.0;
+            };
+            struct StallCmpSource : public FrameSource {
+                bool is_file;
+                std::shared_ptr<StallProbe> probe;
+                int loop_frames = 0;
+                uint64_t seq = 0;
+                StallCmpSource(bool f, std::shared_ptr<StallProbe> p)
+                    : is_file(f), probe(std::move(p)) {}
+                static double now_mono() {
+                    return std::chrono::duration<double>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+                }
+                bool open(std::string&) override {
+                    const int op = probe->opens.fetch_add(1) + 1;
+                    loop_frames = 0;
+                    if (is_file) {
+                        std::lock_guard<std::mutex> lk(probe->tmu);
+                        if (op == 2 && probe->stall_start_s == 0.0) probe->stall_start_s = now_mono();
+                        else if (op == 3 && probe->stall_end_s == 0.0) probe->stall_end_s = now_mono();
+                    }
+                    return !is_shutdown();
+                }
+                int read(FrameBuf& out, int timeout_ms) override {
+                    const int op = probe->opens.load();
+                    if (!is_file) {
+                        if (seq == 0 || probe->resume_live.load()) {
+                            if (seq == 1) {
+                                std::lock_guard<std::mutex> lk(probe->tmu);
+                                if (probe->stall_end_s == 0.0) probe->stall_end_s = now_mono();
+                            }
+                            auto pix = std::make_shared<std::vector<uint8_t>>(64 * 48 * 3, 0x22);
+                            out.seq = seq++; probe->frames_sent.fetch_add(1);
+                            out.w = 64; out.h = 48; out.stride = 64 * 3;
+                            out.fmt = PixFmt::RGB888; out.mem = Mem::Host;
+                            out.host = pix->data(); out.full_host = out.host;
+                            out.full_stride = out.stride; out.full_w = 64; out.full_h = 48;
+                            out.t_mono_s = 1.0 + static_cast<double>(out.seq) * 0.01;
+                            out.hold = pix;
+                            if (seq > 1) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            return kReadFrame;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(probe->tmu);
+                            if (probe->stall_start_s == 0.0) probe->stall_start_s = now_mono();
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 50)));
+                        return kReadTimeout;
+                    }
+                    // Controlled file stream:
+                    //   open 1 (loop 1): 2 frames then kReadEof
+                    //   open 2 (post-reopen): stall >5s -> triggers stall reopen!
+                    //   open >= 3 (after stall recovery): deliver frames cleanly.
+                    if (op == 1 && loop_frames >= 2) return kReadEof;
+                    if (op == 2) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 50)));
+                        return kReadTimeout;
+                    }
+                    ++loop_frames;
+                    auto pix = std::make_shared<std::vector<uint8_t>>(64 * 48 * 3, 0x44);
+                    out.seq = seq++; probe->frames_sent.fetch_add(1);
+                    out.w = 64; out.h = 48; out.stride = 64 * 3;
+                    out.fmt = PixFmt::RGB888; out.mem = Mem::Host;
+                    out.host = pix->data(); out.full_host = out.host;
+                    out.full_stride = out.stride; out.full_w = 64; out.full_h = 48;
+                    out.t_mono_s = 1.0 + static_cast<double>(out.seq) * 0.01;
+                    out.hold = pix;
+                    if (op >= 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    return kReadFrame;
+                }
+                void close() override {}
+                const char* decode_path() const override { return "stall_cmp"; }
+            };
+            struct StallCmpBackend : public Backend {
+                std::unique_ptr<Backend> del_;
+                std::shared_ptr<StallProbe> live_probe, file_probe;
+                StallCmpBackend(std::shared_ptr<StallProbe> lp, std::shared_ptr<StallProbe> fp)
+                    : live_probe(std::move(lp)), file_probe(std::move(fp)) {
+                    std::string e; del_ = create_backend("synthetic", "{}", e);
+                }
+                const char* name() const override { return "stall_cmp"; }
+                Caps caps() const override { Caps c = del_->caps(); c.file_source = true; return c; }
+                std::pair<int, int> model_hw() const override { return del_->model_hw(); }
+                std::string model_sha256() const override { return "stall_cmp"; }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec& sp, std::string&) override {
+                    const bool is_f = sp.url.rfind("file://", 0) == 0;
+                    return std::make_unique<StallCmpSource>(is_f, is_f ? file_probe : live_probe);
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return del_->create_context(i, e);
+                }
+            };
+            auto live_probe = std::make_shared<StallProbe>();
+            auto file_probe = std::make_shared<StallProbe>();
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "stall_cmp";
+            cfg.open_timeout_s = 1.0;  // stall_timeout_s = max(1.0, 5.0) = 5.0s
+            cfg.reconnect_delay_s = 0.02;
+            Runtime rt(std::make_unique<StallCmpBackend>(live_probe, file_probe), cfg, w);
+            std::string err; CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "live-add"},
+                {"stream", {{"index", 0}, {"id", "live0"}, {"url", "rtsp://live/0"}}},
+            });
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "file-add"},
+                {"stream", {{"index", 1}, {"id", "file1"}, {"url", "file:///virtual/stall.mp4"}}},
+            });
+            CHECK(wait_until([&] {
+                return !cap.reply_for("live-add").is_null() && !cap.reply_for("file-add").is_null();
+            }, 2000));
+            CHECK(cap.reply_for("live-add").value("ok", false));
+            CHECK(cap.reply_for("file-add").value("ok", false));
+            // Wait until file stream stalls >5s after loop-1 reopen, triggers open #3,
+            // AND live stream has been silent for >5.05s on the real monotonic clock.
+            CHECK(wait_until([&] {
+                double ls = 0.0;
+                { std::lock_guard<std::mutex> lk(live_probe->tmu); ls = live_probe->stall_start_s; }
+                return file_probe->opens.load() >= 3 && file_probe->frames_sent.load() >= 3 &&
+                       ls > 0.0 && (mono_s() - ls) >= 5.05;
+            }, 8500));
+            live_probe->resume_live = true;
+            CHECK(wait_until([&] { return live_probe->frames_sent.load() >= 2; }, 2000));
+            rt.stop(); w.stop();
+            double live_silent_s = 0.0, file_stall_s = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(live_probe->tmu);
+                live_silent_s = live_probe->stall_end_s - live_probe->stall_start_s;
+            }
+            {
+                std::lock_guard<std::mutex> lk(file_probe->tmu);
+                file_stall_s = file_probe->stall_end_s - file_probe->stall_start_s;
+            }
+            int live_reconn = 0, live_err = 0, file_reconn = 0;
+            for (const auto& j : cap.control("stream_state")) {
+                const int idx = j.value("stream_index", -1);
+                const std::string st = j.value("state", std::string());
+                if (idx == 0 && st == "reconnecting") ++live_reconn;
+                if (idx == 0 && st == "error") ++live_err;
+                if (idx == 1 && st == "reconnecting") ++file_reconn;
+            }
+            CHECK(live_silent_s >= 5.0);
+            CHECK(file_stall_s >= 5.0);
+            CHECK(live_reconn == 0 && live_err == 0);
+            CHECK(live_probe->opens.load() == 1);  // live stream NEVER reopened on >5s timeout
+            CHECK(file_reconn >= 1 && file_probe->opens.load() >= 3);
+        }
+
+        // 4c. Backoff wakeup barrier (on_reopen_before_backoff_hook): op_remove
+        //     triggered right before reopen_cv.wait_for(5s) wakes < 200ms.
+        {
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            cfg.open_timeout_s = 2.0; cfg.reconnect_delay_s = 5.0;
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            Runtime rt(std::move(b), cfg, w);
+            CHECK(rt.start(err));
+            std::mutex bmu; std::condition_variable bcv;
+            bool before_wait = false, go = false;
+            rt.on_reopen_before_backoff_hook = [&](uint32_t) {
+                std::unique_lock<std::mutex> lk(bmu);
+                before_wait = true; bcv.notify_all();
+                bcv.wait(lk, [&] { return go; });
+            };
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "bo-add"},
+                {"stream", {{"index", 0}, {"id", "bo0"},
+                            {"url", "synthetic://?w=64&h=48&fps=50&fail_at_seq=1"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("bo-add").is_null(); }, 2000));
+            {
+                std::unique_lock<std::mutex> lk(bmu);
+                CHECK(bcv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return before_wait; }));
+            }
+            std::thread rm([&] {
+                rt.handle_line(Json{{"op", "remove"}, {"req", "bo-rm"}, {"stream_index", 0}});
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            const auto t0 = std::chrono::steady_clock::now();
+            { std::lock_guard<std::mutex> lk(bmu); go = true; }
+            bcv.notify_all();
+            rm.join();
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0).count();
+            CHECK(dt_ms < 200);
+            CHECK(wait_until([&] { return !cap.reply_for("bo-rm").is_null(); }, 1000));
+            CHECK(cap.reply_for("bo-rm").value("ok", false));
+            rt.stop(); w.stop();
+        }
+
+        // 5. m04 + M3: snapshot_ring=3 eviction fallback, seq=0 latest, AND
+        //    actual decoded JPEG pixel identity verification (3 / 5 / 7 / 7).
+        {
+            Writer w; Capture cap; cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            cfg.snapshot_ring = 3;
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            Runtime rt(std::move(b), cfg, w);
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "snap-add"},
+                {"stream", {{"index", 0}, {"id", "s0"}, {"url", "synthetic://?w=64&h=48&fps=5"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("snap-add").is_null(); }, 2000));
+            CHECK(cap.reply_for("snap-add").value("ok", false));
+            auto st = rt.stream(0);
+            CHECK(st != nullptr);
+            st->quiescing = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            {
+                std::lock_guard<std::mutex> hlk(st->holder_mu);
+                st->ring.clear();
+                for (uint64_t sq = 0; sq <= 5; ++sq) {
+                    SnapshotRingEntry e;
+                    e.seq = sq; e.w = 16; e.h = 16;
+                    e.pixels.assign(16 * 16 * 3, static_cast<uint8_t>(sq * 20));
+                    st->ring.push_back(std::move(e));
+                    while (static_cast<int>(st->ring.size()) > st->ring_cap) st->ring.pop_front();
+                }
+                CHECK(st->ring.size() == 3);
+                CHECK(st->ring.front().seq == 3 && st->ring.back().seq == 5);
+            }
+            rt.handle_line(Json{{"op", "snapshot"}, {"req", "snap-hit3"}, {"stream_index", 0}, {"seq", 3}, {"crop", false}});
+            rt.handle_line(Json{{"op", "snapshot"}, {"req", "snap-hit5"}, {"stream_index", 0}, {"seq", 5}, {"crop", false}});
+#if defined(VB_HAVE_JPEG)
+            CHECK(wait_until([&] { return cap.snapshots().size() >= 2; }, 2000));
+            CHECK(cap.snapshots()[0].at("seq").get<uint64_t>() == 3);
+            CHECK(cap.snapshots()[1].at("seq").get<uint64_t>() == 5);
+#else
+            CHECK(wait_until([&] {
+                return !cap.reply_for("snap-hit3").is_null() && !cap.reply_for("snap-hit5").is_null();
+            }, 2000));
+#endif
+            {
+                std::lock_guard<std::mutex> hlk(st->holder_mu);
+                for (uint64_t sq = 6; sq <= 7; ++sq) {
+                    SnapshotRingEntry e;
+                    e.seq = sq; e.w = 16; e.h = 16;
+                    e.pixels.assign(16 * 16 * 3, static_cast<uint8_t>(sq * 20));
+                    st->ring.push_back(std::move(e));
+                    while (static_cast<int>(st->ring.size()) > st->ring_cap) st->ring.pop_front();
+                }
+                CHECK(st->ring.size() == 3);
+                CHECK(st->ring.front().seq == 5 && st->ring.back().seq == 7);
+            }
+            rt.handle_line(Json{{"op", "snapshot"}, {"req", "snap-evict"}, {"stream_index", 0}, {"seq", 3}, {"crop", false}});
+            rt.handle_line(Json{{"op", "snapshot"}, {"req", "snap-zero"}, {"stream_index", 0}, {"seq", 0}, {"crop", false}});
+#if defined(VB_HAVE_JPEG)
+            CHECK(wait_until([&] { return cap.snapshots().size() >= 4; }, 2000));
+            CHECK(cap.snapshots()[2].at("seq").get<uint64_t>() == 7);
+            CHECK(cap.snapshots()[3].at("seq").get<uint64_t>() == 7);
+            auto jpegs = cap.snapshot_jpegs();
+            CHECK(jpegs.size() >= 4);
+            // M3: Decode actual JPEG bytes and verify pixel brightness matches
+            // solid fills for seq 3 (60), 5 (100), 7 (140), 7 (140).
+            const double expect_luma[4] = {60.0, 100.0, 140.0, 140.0};
+            for (int k = 0; k < 4; ++k) {
+                const double luma = decode_jpeg_mean_luma(jpegs[static_cast<size_t>(k)]);
+                CHECK(std::fabs(luma - expect_luma[k]) <= 12.0);
+            }
+#else
+            CHECK(wait_until([&] {
+                return !cap.reply_for("snap-evict").is_null() && !cap.reply_for("snap-zero").is_null();
+            }, 2000));
+#endif
+            st->quiescing = false;
+            rt.stop();
+            w.stop();
+        }
+        (void)make_rgb_frame;
+        std::printf("W1-1c M07/M1/M2/M3/m04 runtime tests: OK\n");
     }
 
     (void)fixtures;
