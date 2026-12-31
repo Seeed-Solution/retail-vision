@@ -5,6 +5,7 @@
 //     close()/open() (so a forced failure at fail_at_seq happens once);
 //   - fail_at_seq: read() returns -1 once when seq reaches that value
 //     (used by test_pool to exercise the reconnect path).
+#include <cerrno>
 #include <climits>
 #include <algorithm>
 #include <condition_variable>
@@ -15,6 +16,8 @@
 #include <thread>
 
 #include "sources/synthetic.h"
+#include "sources/offline_source.h"
+#include <optional>
 #include "dev_tensor.h"
 #include "vb/json.h"
 #include "vb/letterbox.h"
@@ -378,6 +381,66 @@ std::unique_ptr<Backend> make_synthetic_backend(const std::string& backend_json,
                                                 std::string& err) {
     (void)err;
     return std::make_unique<SyntheticBackend>(backend_json);
+}
+
+namespace {
+bool parse_strict_long(const std::string& s, long& out) {
+    if (s.empty()) return false;
+    char* end = nullptr; errno = 0; long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    out = v; return true;
+}
+class SyntheticOfflineSource : public OfflineSource {
+public:
+    SyntheticOfflineSource(SyntheticParams p, uint64_t n) : p_(p), total_frames_(n) {}
+    bool open(const OfflineStopCheck& stop, std::string& err) override {
+        if (!sleep_check(p_.open_delay_ms, stop)) return false;
+        if (total_frames_ == 0) { err = "synthetic source has 0 frames"; return false; }
+        next_seq_ = 0; first_frame_.reset();
+        OfflineFrame f; if (!build_frame(0, f, err)) return false;
+        next_seq_ = 1; first_frame_ = std::move(f); return true;
+    }
+    OfflineReadStatus read(OfflineFrame& out, int, const OfflineStopCheck& stop, std::string& err) override {
+        if ((stop && stop()) || !sleep_check(p_.read_delay_ms, stop)) return OfflineReadStatus::Cancelled;
+        if (first_frame_) { out = std::move(*first_frame_); first_frame_.reset(); return OfflineReadStatus::Frame; }
+        if (next_seq_ >= total_frames_) return OfflineReadStatus::Eof;
+        const uint64_t seq = next_seq_++;
+        if (p_.fail_at_seq != 0 && seq == p_.fail_at_seq) { err = "synthetic forced failure"; return OfflineReadStatus::Error; }
+        return build_frame(seq, out, err) ? OfflineReadStatus::Frame : OfflineReadStatus::Error;
+    }
+    void close() override { first_frame_.reset(); }
+    const char* decode_path() const override { return "synthetic"; }
+    const char* pts_source() const override { return "synthetic_generated"; }
+private:
+    static bool sleep_check(int ms, const OfflineStopCheck& stop) {
+        if (stop && stop()) return false;
+        while (ms > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(std::min(ms, 20))); ms -= 20; if (stop && stop()) return false; }
+        return true;
+    }
+    bool build_frame(uint64_t seq, OfflineFrame& out, std::string& err) const {
+        if (!synthetic_dims_ok(p_.w, p_.h, err)) return false;
+        const size_t n = static_cast<size_t>(p_.w) * static_cast<size_t>(p_.h) * 3;
+        auto px = std::make_shared<std::vector<uint8_t>>(n);
+        for (size_t i = 0; i < n; ++i) (*px)[i] = static_cast<uint8_t>((seq * 31 + i) & 0xff);
+        out = OfflineFrame{}; out.buf.seq = seq; out.buf.w = out.buf.full_w = out.orig_w = p_.w; out.buf.h = out.buf.full_h = out.orig_h = p_.h;
+        out.buf.stride = out.buf.full_stride = p_.w * 3; out.buf.fmt = PixFmt::RGB888; out.buf.mem = Mem::Host;
+        out.buf.host = out.buf.full_host = px->data(); out.buf.hold = std::move(px);
+        out.media_pts_ns = static_cast<int64_t>((seq * 1000000000ULL) / static_cast<uint64_t>(p_.fps));
+        out.presentation_index = seq; return true;
+    }
+    SyntheticParams p_; uint64_t total_frames_ = 0, next_seq_ = 0; std::optional<OfflineFrame> first_frame_;
+};
+}  // namespace
+bool synthetic_offline_url_ok(const std::string& url, std::string& err) {
+    if (url.rfind("synthetic://", 0) != 0) { err = "expected synthetic:// url"; return false; }
+    auto q = parse_query(url); long n = -1;
+    if (auto it = q.find("frames"); it == q.end() || !parse_strict_long(it->second, n) || n < 0) { err = "synthetic:// requires frames=N"; return false; }
+    SyntheticParams p = SyntheticParams::from_url(url); return synthetic_dims_ok(p.w, p.h, err);
+}
+std::unique_ptr<OfflineSource> make_synthetic_offline_source(const OfflineSourceSpec& spec, std::string& err) {
+    if (!synthetic_offline_url_ok(spec.url, err)) return nullptr;
+    auto q = parse_query(spec.url); long n = 0; parse_strict_long(q["frames"], n);
+    return std::make_unique<SyntheticOfflineSource>(SyntheticParams::from_url(spec.url), static_cast<uint64_t>(n));
 }
 
 }  // namespace vb

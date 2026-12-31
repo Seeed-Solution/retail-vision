@@ -14,6 +14,11 @@
 #include <gst/video/video.h>
 
 #include "sources/gst_source.h"
+#include "sources/gst_offline_util.h"
+#include "sources/offline_source.h"
+
+#include <optional>
+#include <unistd.h>
 
 namespace vb {
 namespace {
@@ -395,6 +400,62 @@ std::unique_ptr<FrameSource> make_gst_source(const StreamSpec& s, std::string& e
     // surfaces at add-time semantics without connecting (open() is called by
     // the runtime's source thread and performs the bounded start).
     if (!src->build(err)) return nullptr;
+    return src;
+}
+
+namespace {
+class CpuGstOfflineSource : public OfflineSource {
+public:
+    explicit CpuGstOfflineSource(int in_fd) : in_fd_(in_fd) {}
+    ~CpuGstOfflineSource() override { close(); }
+    bool build(std::string& err) {
+        if (in_fd_ < 0) { err = "cpu offline source requires pre-opened regular fd"; return false; }
+        const char* nm[7] = {"fdsrc", "decodebin", "capsfilter", "videoconvert", "videoscale", "capsfilter", "appsink"};
+        GstElement* e[7] = {};
+        for (int i = 0; i < 7; ++i) if (!(e[i] = gst_element_factory_make(nm[i], nullptr))) {
+            err = std::string("GStreamer element unavailable: ") + nm[i];
+            for (GstElement* x : e) if (x) gst_object_unref(x);
+            return false;
+        }
+        g_object_set(e[0], "fd", in_fd_, nullptr);
+        GstCaps* ic = gst_caps_new_simple("video/x-raw", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
+        GstCaps* oc = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
+        g_object_set(e[2], "caps", ic, nullptr); g_object_set(e[5], "caps", oc, nullptr);
+        gst_caps_unref(ic); gst_caps_unref(oc);
+        g_object_set(e[6], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);
+        if (!(pipeline_ = gst_pipeline_new("vb-offline-cpu"))) { err = "gst_pipeline_new failed"; for (GstElement* x : e) gst_object_unref(x); return false; }
+        gst_bin_add_many(GST_BIN(pipeline_), e[0], e[1], e[2], e[3], e[4], e[5], e[6], nullptr);
+        if (!gst_element_link(e[0], e[1]) || !gst_element_link_many(e[2], e[3], e[4], e[5], e[6], nullptr)) { err = "failed to link pipeline"; close(); return false; }
+        sink_ = GST_ELEMENT(gst_object_ref(e[6]));
+        pad_state_ = std::make_shared<PadState>(); pad_state_->pipeline = pipeline_; pad_state_->video_target = e[2];
+        if (!connect_pad_signal(pad_state_, e[1], "autoplug-continue", G_CALLBACK(gst_offline_autoplug_continue)) ||
+            !connect_pad_signal(pad_state_, e[1], "pad-added", G_CALLBACK(gst_offline_pad_added)) ||
+            !connect_pad_signal(pad_state_, e[1], "no-more-pads", G_CALLBACK(gst_offline_no_more_pads))) { err = "signal connect failed"; close(); return false; }
+        return true;
+    }
+    bool open(const OfflineStopCheck& stop, std::string& err) override {
+        if (!pipeline_ || !sink_) { err = "pipeline not built"; return false; }
+        next_pidx_ = 1; prev_pts_ns_ = -1; first_frame_.reset();
+        if (!gst_offline_open_loop(pipeline_, sink_, pad_state_, stop, first_frame_, prev_pts_ns_, err)) { close(); return false; }
+        return true;
+    }
+    OfflineReadStatus read(OfflineFrame& out, int ms, const OfflineStopCheck& stop, std::string& err) override {
+        if (!pipeline_ || !sink_) { err = "pipeline closed"; return OfflineReadStatus::Error; }
+        return gst_offline_read_loop(pipeline_, sink_, pad_state_, ms, stop, first_frame_, next_pidx_, prev_pts_ns_, out, err);
+    }
+    void close() override { first_frame_.reset(); close_pad_state(pad_state_, pipeline_, sink_, in_fd_); pad_state_.reset(); }
+    const char* decode_path() const override { return "sw"; }
+    const char* pts_source() const override { return "media_pts"; }
+private:
+    int in_fd_ = -1; GstElement *pipeline_ = nullptr, *sink_ = nullptr;
+    std::shared_ptr<PadState> pad_state_; std::optional<OfflineFrame> first_frame_;
+    uint64_t next_pidx_ = 1; int64_t prev_pts_ns_ = -1;
+};
+}  // namespace
+std::unique_ptr<OfflineSource> make_cpu_gst_offline_source(const OfflineSourceSpec& spec, std::string& err) {
+    static GstInit init;
+    auto src = std::make_unique<CpuGstOfflineSource>(spec.in_fd);
+    if (!src->build(err)) { src->close(); return nullptr; }
     return src;
 }
 
