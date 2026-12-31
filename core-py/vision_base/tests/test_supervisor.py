@@ -200,7 +200,7 @@ def test_sharding_client_ids_and_schemas(tmp_path, broker):
         broker.publish_down("site/vision/vb-test-01/cmd/control", json.dumps({
             "schema": "vb.command/1", "device_id": "vb-test-01",
             "request_id": "r-add-1", "command": "add_stream",
-            "params": {"stream_id": "cam-99", "url": "fake://99"}}).encode())
+            "params": {"stream_id": "cam-99", "url": "rtsp://fake.local/99"}}).encode())
         ack_msg = broker.wait_publish("site/vision/vb-test-01/cmd/ack")
         ack = json.loads(ack_msg["payload"])
         assert ack["request_id"] == "r-add-1" and ack["ok"] is True
@@ -524,7 +524,7 @@ def test_add_stream_while_runtime_is_restarting_is_acked_not_ok(tmp_path, broker
                  timeout_s=20, what="runtime restarts=1")
         # the shard now sits in its 5 s backoff with no runtime client
         send_command(broker, root, "vb-test-08", "r-add-restarting", "add_stream",
-                     {"stream_id": "cam-9", "url": "fake://9"})
+                     {"stream_id": "cam-9", "url": "rtsp://fake.local/9"})
         ack = wait_ack(broker, f"{root}/cmd/ack", "r-add-restarting")
         assert ack["ok"] is False
         assert "restarting" in ack["error"]
@@ -547,7 +547,7 @@ def test_new_shard_add_failure_is_acked_not_ok(tmp_path, broker, monkeypatch):
         wait_for(lambda: get_healthz(port)[1]["shards"][0]["alive"], timeout_s=30)
         # per_worker=1 with one stream already: this needs a whole new shard
         send_command(broker, root, "vb-test-08b", "r-add-new", "add_stream",
-                     {"stream_id": "cam-9", "url": "fake://9"})
+                     {"stream_id": "cam-9", "url": "rtsp://fake.local/9"})
         ack = wait_ack(broker, f"{root}/cmd/ack", "r-add-new")
         assert ack["ok"] is False
         assert "synthetic rejection" in ack["error"]
