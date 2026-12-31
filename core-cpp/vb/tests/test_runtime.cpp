@@ -1100,6 +1100,152 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 14) M1 + R4-m1: open() deadline, bounded retry, and err.clear() ----
+    {
+        struct Probe {
+            std::atomic<int> open_calls{0};
+            std::atomic<int> close_calls{0};
+            int delay_ms = 0;
+            int fail_first_n = 0;
+            bool return_ok = false;
+            std::string fail_err = "probe open failed";
+        };
+        class ProbeSource final : public FrameSource {
+        public:
+            explicit ProbeSource(std::shared_ptr<Probe> p) : p_(std::move(p)) {}
+            bool open(std::string& err) override {
+                const int n = ++p_->open_calls;
+                if (p_->delay_ms > 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(p_->delay_ms));
+                if (p_->fail_first_n > 0) {
+                    if (n <= p_->fail_first_n) { err = p_->fail_err; return false; }
+                    return true;
+                }
+                if (!p_->return_ok) { err = p_->fail_err; return false; }
+                return true;
+            }
+            int read(FrameBuf&, int) override { return 0; }
+            void close() override { ++p_->close_calls; }
+            const char* decode_path() const override { return "probe"; }
+        private:
+            std::shared_ptr<Probe> p_;
+        };
+        class ProbeBackend final : public Backend {
+        public:
+            explicit ProbeBackend(std::shared_ptr<Probe> p) : p_(std::move(p)) {
+                std::string e;
+                delegate_ = create_backend("synthetic", "{}", e);
+                CHECK(delegate_ != nullptr);
+            }
+            const char* name() const override { return "probe"; }
+            Caps caps() const override { return delegate_->caps(); }
+            std::pair<int, int> model_hw() const override { return delegate_->model_hw(); }
+            std::string model_sha256() const override { return "probe"; }
+            std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+                return std::make_unique<ProbeSource>(p_);
+            }
+            std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                return delegate_->create_context(i, e);
+            }
+        private:
+            std::shared_ptr<Probe> p_;
+            std::unique_ptr<Backend> delegate_;
+        };
+
+        // Case A: open() fails once after 30ms with open_timeout_s=0.08 ->
+        // remaining 50ms < 100ms backoff -> exits at deadline with open_calls==1.
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 30;
+            probe->return_ok = false;
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.08;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-retry-bound"},
+                {"stream", {{"index", 0}, {"id", "p0"}, {"url", "probe://0"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-retry-bound").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-retry-bound");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "probe open failed");
+            CHECK(probe->open_calls.load() == 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        // Case B: open() returns true AFTER open_timeout_s (150ms > 50ms) ->
+        // must close immediately, fail with "open timeout", and never register.
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 150;
+            probe->return_ok = true;
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.05;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-slow-true"},
+                {"stream", {{"index", 0}, {"id", "p1"}, {"url", "probe://1"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-slow-true").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-slow-true");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "open timeout");
+            CHECK(probe->open_calls.load() == 1);
+            CHECK(probe->close_calls.load() >= 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        // Case C (R4-m1): first open() fails with "pending", second succeeds,
+        // ROI read() keeps returning 0 -> err must have been cleared on open
+        // success so final error is exactly "roi handshake timeout".
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 5;
+            probe->fail_first_n = 1;
+            probe->fail_err = "pending";
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.25;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-retry-roi-timeout"},
+                {"stream", {
+                    {"index", 0}, {"id", "p2"}, {"url", "probe://2"},
+                    {"options", {{"roi_crop", {0.1, 0.1, 0.9, 0.9}}}},
+                }},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-retry-roi-timeout").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-retry-roi-timeout");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "roi handshake timeout");
+            CHECK(probe->open_calls.load() == 2);
+            CHECK(probe->close_calls.load() >= 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        std::printf("open deadline + R4-m1 err.clear: OK\n");
+    }
+
     (void)fixtures;
     std::printf("test_runtime: all OK (plugin end-to-end: %s)\n",
                 cc_ok ? "ran" : "SKIPPED (no working cc)");

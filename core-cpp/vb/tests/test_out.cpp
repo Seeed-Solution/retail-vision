@@ -634,6 +634,49 @@ void test_confirmed_puback_and_drop_notifications() {
     CHECK(stopped == static_cast<int>(vb::MqttLite::kQueueLimit + 1));
 }
 
+std::string publish_topic(const std::string& body) {
+    CHECK(body.size() >= 2);
+    const size_t tlen = (uint8_t(body[0]) << 8) | uint8_t(body[1]);
+    CHECK(body.size() >= 2 + tlen);
+    return body.substr(2, tlen);
+}
+
+std::string publish_payload(const std::string& body) {
+    CHECK(body.size() >= 2);
+    const size_t tlen = (uint8_t(body[0]) << 8) | uint8_t(body[1]);
+    CHECK(body.size() >= 2 + tlen + 2);
+    return body.substr(2 + tlen + 2);
+}
+
+// Reads the first QoS1 PUBLISH after CONNACK and strictly asserts it is
+// the retained online status (`R/status` with `"online":true`), then ACKs it.
+void ack_online_checked(Loopback& lb, double deadline) {
+    uint8_t type = 0;
+    std::string body;
+    CHECK(lb.read_packet(deadline, type, body));
+    CHECK(type == 3);
+    CHECK_STREQ(publish_topic(body), "R/status");
+    CHECK(publish_payload(body).find("\"online\":true") != std::string::npos);
+    ack_pid(lb, publish_pid(body));
+}
+
+// Reads QoS1 PUBLISH packets until `want_topic` arrives, ACKing any intervening
+// `R/status` messages (e.g. a prior online status requeued across a fast drop).
+uint16_t read_publish_until_topic(Loopback& lb, const std::string& want_topic,
+                                  double deadline) {
+    for (;;) {
+        uint8_t type = 0;
+        std::string body;
+        CHECK(lb.read_packet(deadline, type, body));
+        CHECK(type == 3);
+        const std::string topic = publish_topic(body);
+        const uint16_t pid = publish_pid(body);
+        if (topic == want_topic) return pid;
+        CHECK_STREQ(topic, "R/status");
+        ack_pid(lb, pid);
+    }
+}
+
 void test_confirmed_reconnect_ack() {
     Loopback lb;
     CHECK(lb.start());
@@ -645,22 +688,22 @@ void test_confirmed_reconnect_ack() {
     std::string err;
     CHECK(mqtt.start(err));
     broker_handshake(lb, mqtt);
-    ack_online(lb);
+    ack_online_checked(lb, now_s() + 5.0);
     std::atomic<int> ok{0}, failed{0};
     mqtt.publish_confirmed("events/reconnect", "payload", false,
         [&](bool confirmed) { if (confirmed) ++ok; else ++failed; });
     uint8_t type = 0; std::string body;
-    CHECK(lb.read_packet(now_s() + 5.0, type, body));
-    CHECK(type == 3);
+    (void)read_publish_until_topic(lb, "R/events/reconnect", now_s() + 5.0);
     ::close(lb.conn); lb.conn = -1;
     CHECK(lb.accept_one(now_s() + 8.0));
     CHECK(lb.read_packet(now_s() + 5.0, type, body));
     CHECK(type == 1);
     lb.send(std::string("\x20\x02\x00\x00", 4));
-    ack_online(lb);
-    CHECK(lb.read_packet(now_s() + 8.0, type, body));
-    CHECK(type == 3);
-    ack_pid(lb, publish_pid(body));
+    // First packet after reconnect CONNACK MUST be retained R/status (online).
+    ack_online_checked(lb, now_s() + 8.0);
+    const uint16_t resent_pid =
+        read_publish_until_topic(lb, "R/events/reconnect", now_s() + 8.0);
+    ack_pid(lb, resent_pid);
     const double deadline = now_s() + 2.0;
     while (ok.load() != 1 && now_s() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -669,16 +712,15 @@ void test_confirmed_reconnect_ack() {
     // A second disconnect after the one permitted resend reports failure once.
     mqtt.publish_confirmed("events/exhaust", "payload", false,
         [&](bool confirmed) { if (confirmed) ++ok; else ++failed; });
-    CHECK(lb.read_packet(now_s() + 5.0, type, body));
-    CHECK(type == 3);
+    (void)read_publish_until_topic(lb, "R/events/exhaust", now_s() + 5.0);
     ::close(lb.conn); lb.conn = -1;
     CHECK(lb.accept_one(now_s() + 8.0));
     CHECK(lb.read_packet(now_s() + 5.0, type, body));
     CHECK(type == 1);
     lb.send(std::string("\x20\x02\x00\x00", 4));
-    ack_online(lb);
-    CHECK(lb.read_packet(now_s() + 8.0, type, body));
-    CHECK(type == 3);
+    // First packet after second reconnect CONNACK MUST be retained R/status.
+    ack_online_checked(lb, now_s() + 8.0);
+    (void)read_publish_until_topic(lb, "R/events/exhaust", now_s() + 8.0);
     ::close(lb.conn); lb.conn = -1;
     const double failed_deadline = now_s() + 3.0;
     while (failed.load() != 1 && now_s() < failed_deadline)

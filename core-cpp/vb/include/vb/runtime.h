@@ -276,6 +276,9 @@ struct StreamState {
 
     // Dev-mode VBT1 rate limiter (§6.12 dev.max_fps).
     DevRateLimiter dev_limiter;
+
+    // Active frame source reference so Runtime::stop() can wake blocking read().
+    std::shared_ptr<FrameSource> source;
 };
 
 struct AddRequest {
@@ -283,6 +286,7 @@ struct AddRequest {
     StreamSpec spec;
     Json analyzers;
     std::atomic<bool> cancelled{false};
+    std::shared_ptr<FrameSource> active_source;  // guarded by Runtime::add_mu_
 };
 
 class Runtime {
@@ -356,7 +360,7 @@ private:
     void maybe_send_dev_tensors(StreamState& s, const FrameBuf& f,
                                 const DetectionResult& res, InferenceContext* ctx);
     void source_thread(std::shared_ptr<StreamState> s,
-                       std::unique_ptr<FrameSource> src,
+                       std::shared_ptr<FrameSource> src,
                        std::optional<FrameBuf> first = std::nullopt);
     void stats_thread();
     void image_thread();
