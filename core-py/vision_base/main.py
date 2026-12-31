@@ -54,12 +54,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     def _shutdown(signum, frame):
-        sup.stop()
+        sup.request_stop()
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
-    sup.start()
-    sup.wait()
+    try:
+        sup.start()
+        sup.wait()
+    finally:
+        sup.stop()
     return 0
 
 

@@ -31,6 +31,9 @@
   index occupied until teardown completes; `HailoSource` factory preflights
   without entering `PLAYING`; `test_out` verifies `RETAIN=1` and `QoS=1` on
   initial and reconnect `R/status` publishes.
+- Signal shutdown (`main.py` / `supervisor.py`) uses lock-free
+  `Supervisor.request_stop()` with idempotent `finally: sup.stop()` cleanup
+  and non-overlapping watchdog shard reclamation (`_reclaim_until_exited`).
 
 ### retail_core 0.2.1
 

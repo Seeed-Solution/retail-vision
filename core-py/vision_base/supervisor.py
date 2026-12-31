@@ -291,7 +291,25 @@ class Supervisor:
         self._cmd_dropped = 0
         self._cmd_cv = threading.Condition()
         self._stop = threading.Event()
+        self._stop_requested = False
+        self._cleanup_mu = threading.Lock()
         self._t0 = time.monotonic()
+
+    def _stopping(self) -> bool:
+        return self._stop_requested or self._stop.is_set()
+
+    def _wait_stop(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not self._stopping():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self._stop.wait(min(0.05, left))
+        return True
+
+    def request_stop(self) -> None:
+        """Signal-safe non-blocking stop request (acquires zero locks, M5)."""
+        self._stop_requested = True
 
     # ---------------------------------------------------------------- helpers
 
@@ -426,9 +444,11 @@ class Supervisor:
     # ------------------------------------------------------------- supervision
 
     def _watchdog_loop(self) -> None:
-        while not self._stop.wait(0.5):
+        while not self._wait_stop(0.5):
             now = time.monotonic()
-            for handle in list(self.shards):
+            with self._mu:
+                handles = list(self.shards)
+            for handle in handles:
                 if handle.restarting:
                     continue
                 if handle.in_process:
@@ -447,7 +467,7 @@ class Supervisor:
                     stalled = now - handle.last_hb > self.heartbeat_timeout_s
                 if exited or stalled:
                     with self._mu:
-                        if self._stop.is_set() or handle.restarting:
+                        if self._stopping() or handle.restarting:
                             continue
                         handle.alive = False
                         handle.restarts += 1
@@ -471,34 +491,49 @@ class Supervisor:
                 handle.conn.send({"op": "stop"})
             except Exception:
                 pass
+            try:
+                handle.conn.close()
+            except Exception:
+                pass
             if handle.proc is not None:
                 handle.proc.join(timeout=3.0)
-        else:
-            proc = handle.proc
-            if proc is not None:
-                if proc.is_alive():
-                    proc.terminate()
+            return
+        proc = handle.proc
+        if proc is not None:
+            if proc.is_alive():
+                proc.terminate()
+            try:
+                proc.join(timeout=2.0)
+            except Exception:
+                pass
+            if proc.is_alive():
+                proc.kill()
                 try:
                     proc.join(timeout=2.0)
                 except Exception:
                     pass
-                if proc.is_alive():
-                    proc.kill()
-                    try:
-                        proc.join(timeout=2.0)
-                    except Exception:
-                        pass
         try:
             handle.conn.close()
         except Exception:
             pass
 
-    def _restart_shard(self, handle: _ShardHandle) -> None:
+    def _reclaim_until_exited(self, handle: _ShardHandle) -> bool:
+        """Reclaim ``handle`` and refuse to return True while its thread or
+        process is still alive so replacements never overlap."""
         self._reclaim_shard(handle)
-        if self._stop.wait(self.backoff_s):
+        while handle.proc is not None and handle.proc.is_alive():
+            if self._wait_stop(0.2):
+                return False
+            self._reclaim_shard(handle)
+        return not self._stopping()
+
+    def _restart_shard(self, handle: _ShardHandle) -> None:
+        if not self._reclaim_until_exited(handle):
+            return
+        if self._wait_stop(self.backoff_s):
             return                          # stop() during the backoff (item 10)
         with self._mu:
-            if self._stop.is_set():
+            if self._stopping():
                 return
             try:
                 pos = self.shards.index(handle)
@@ -533,6 +568,8 @@ class Supervisor:
                   "score_threshold": params.get("score_threshold"),
                   "options": params.get("options", {})}
         with self._mu:
+            if self._stopping():
+                raise CommandError("supervisor stopping")
             total = sum(len(h.streams) for h in self.shards)
         if total >= self.cfg.runtime["max_streams"]:
             raise CommandError(f"at most {self.cfg.runtime['max_streams']} streams")
@@ -542,8 +579,10 @@ class Supervisor:
                 raise CommandError("exclusive device allows a single shard")
             if isinstance(self.workers, int) and len(self.shards) >= self.workers:
                 raise CommandError(f"workers limit {self.workers} reached")
-            index = len(self.shards)
             with self._mu:
+                if self._stopping():
+                    raise CommandError("supervisor stopping")
+                index = len(self.shards)
                 handle = self._spawn_shard(index, [])
                 self.shards.append(handle)
             # Wait for the new shard's real add verdict before committing the
@@ -700,7 +739,7 @@ class Supervisor:
 
     def _status_loop(self) -> None:
         interval = max(0.5, float(self.cfg.mqtt.get("status_interval_s", 10)))
-        while not self._stop.wait(interval):
+        while not self._wait_stop(interval):
             self._publish_status()
 
     # ---------------------------------------------------------------- healthz
@@ -774,11 +813,11 @@ class Supervisor:
             self._cmd_cv.notify_all()
 
     def _cmd_loop(self) -> None:
-        while not self._stop.is_set():
+        while not self._stopping():
             with self._cmd_cv:
-                while not self._cmd_q and not self._stop.is_set():
-                    self._cmd_cv.wait(0.5)
-                if self._stop.is_set():
+                while not self._cmd_q and not self._stopping():
+                    self._cmd_cv.wait(0.05)
+                if self._stopping():
                     return
                 raw = self._cmd_q.pop(0)
                 self._cmd_q_bytes = max(0, self._cmd_q_bytes - len(raw))
@@ -799,6 +838,9 @@ class Supervisor:
     # -------------------------------------------------------------- lifecycle
 
     def start(self) -> None:
+        if self._stopping():
+            self.stop()
+            return
         # owner-only service directory (report item 23)
         atomicio.ensure_private_dir(self.state_dir, tighten=True)
         mqtt = self.cfg.mqtt
@@ -810,6 +852,26 @@ class Supervisor:
             will=Will(f"{self.topic_root}/status", self._offline_payload(),
                       qos=1, retain=True))
         self._control.connect(timeout_s=10.0)
+        if self._stopping():
+            self.stop()
+            return
+
+        n = len(self.cfg.streams)
+        count = self._shard_count_for(n)
+        aborted = False
+        with self._mu:
+            for i in range(count):
+                if self._stopping():
+                    aborted = True
+                    break
+                streams = [dict(s) for j, s in enumerate(self.cfg.streams)
+                           if j % count == i]
+                handle = self._spawn_shard(i, streams)
+                self.shards.append(handle)
+        if aborted or self._stopping():
+            self.stop()
+            return
+
         if bool(mqtt.get("control_enabled", True)):
             self._control.subscribe(f"{self.topic_root}/cmd/control", 1,
                                     self._on_control_message)
@@ -818,65 +880,69 @@ class Supervisor:
         self._watchdog.start()
         self._status_thread.start()
 
-        n = len(self.cfg.streams)
-        count = self._shard_count_for(n)
-        with self._mu:
-            for i in range(count):
-                streams = [dict(s) for j, s in enumerate(self.cfg.streams)
-                           if j % count == i]
-                handle = self._spawn_shard(i, streams)
-                self.shards.append(handle)
-
+        if self._stopping():
+            self.stop()
+            return
         # Loopback unless the configuration says otherwise (item 20): the
         # default here matches config.DEFAULTS["health"]["host"].
-        self._health = HealthServer(self.cfg.health.get("host", "127.0.0.1"),
-                                    int(self.cfg.health.get("port", 8099)),
-                                    self.healthz_snapshot)
+        health = HealthServer(self.cfg.health.get("host", "127.0.0.1"),
+                              int(self.cfg.health.get("port", 8099)),
+                              self.healthz_snapshot)
+        if self._stopping():
+            self.stop()
+            return
+        self._health = health
         self._health.start()
 
     def wait(self) -> None:
-        """Block until stop() (used by main.py; SIGINT handler calls stop)."""
-        while not self._stop.wait(0.5):
-            pass
+        """Block until request_stop()/stop() (used by main.py)."""
+        while not self._stopping():
+            self._stop.wait(0.05)
 
     def stop(self, timeout_s: float = 10.0) -> None:
-        if self._stop.is_set():
-            return
+        self._stop_requested = True
         self._stop.set()
         with self._cmd_cv:
             self._cmd_cv.notify_all()
-        # graceful shard stop (they exit their run loop, stopping vb-runtime)
-        with self._mu:
-            handles = list(self.shards)
-        for h in handles:
-            try:
-                h.conn.send({"op": "stop"})
-            except Exception:
-                pass
-        deadline = time.monotonic() + 3.0
-        for h in handles:
-            if h.in_process or h.proc is None:
-                continue
-            h.proc.join(timeout=max(0.1, deadline - time.monotonic()))
-            if h.proc.is_alive():
-                h.proc.terminate()
-                h.proc.join(timeout=3.0)
-        for h in handles:
-            try:
-                h.conn.close()
-            except Exception:
-                pass
-        # clean offline status (no LWT race: we still hold the session)
-        if self._control is not None and self._control.connected:
-            try:
-                self._control.publish(f"{self.topic_root}/status",
-                                      self._offline_payload(), qos=1,
-                                      retain=True, timeout_s=2.0)
-            except Exception:
-                pass
-            self._control.close()
-        if self._health is not None:
-            self._health.stop()
+        with self._cleanup_mu:
+            # graceful shard stop (they exit their run loop, stopping vb-runtime)
+            with self._mu:
+                handles = list(self.shards)
+            for h in handles:
+                try:
+                    h.conn.send({"op": "stop"})
+                except Exception:
+                    pass
+            deadline = time.monotonic() + 3.0
+            for h in handles:
+                if h.proc is None:
+                    continue
+                if h.in_process:
+                    h.proc.join(timeout=max(0.1, deadline - time.monotonic()))
+                    continue
+                h.proc.join(timeout=max(0.1, deadline - time.monotonic()))
+                if h.proc.is_alive():
+                    h.proc.terminate()
+                    h.proc.join(timeout=3.0)
+            for h in handles:
+                try:
+                    h.conn.close()
+                except Exception:
+                    pass
+            # clean offline status (no LWT race: we still hold the session)
+            if self._control is not None:
+                if self._control.connected:
+                    try:
+                        self._control.publish(f"{self.topic_root}/status",
+                                              self._offline_payload(), qos=1,
+                                              retain=True, timeout_s=2.0)
+                    except Exception:
+                        pass
+                self._control.close()
+                self._control = None
+            if self._health is not None:
+                self._health.stop()
+                self._health = None
 
 
 class _ControlOps:
