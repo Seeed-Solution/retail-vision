@@ -25,16 +25,25 @@ def letterbox_correction(frame_width, frame_height, model_width, model_height):
 
 def build_vision_payload(timestamp_ms, frame_id, fps, inference_time_ms, zone,
                          persons, frame_width, frame_height,
-                         model_width=640, model_height=640):
+                         model_width=640, model_height=640, *, geom=None):
     """One batched VisionPayload per publish cycle (see contracts/MQTT.md)."""
-    sx, sy, ox, oy = letterbox_correction(frame_width, frame_height,
-                                          model_width, model_height)
+    if geom is not None:
+        from vision_base.letterbox import box_to_source_norm
+        sx = sy = ox = oy = None
+    else:
+        box_to_source_norm = None
+        sx, sy, ox, oy = letterbox_correction(frame_width, frame_height,
+                                              model_width, model_height)
     out = []
     for slot, p in enumerate(persons):
-        real_cx = (p.detection.x - ox) / sx
-        real_cy = (p.detection.y - oy) / sy
-        real_w = p.detection.w / sx
-        real_h = p.detection.h / sy
+        if geom is not None:
+            real_cx, real_cy, real_w, real_h = box_to_source_norm(
+                geom, p.detection.x, p.detection.y, p.detection.w, p.detection.h)
+        else:
+            real_cx = (p.detection.x - ox) / sx
+            real_cy = (p.detection.y - oy) / sy
+            real_w = p.detection.w / sx
+            real_h = p.detection.h / sy
         out.append({
             # Index within this batch. Every person in one message shares a
             # timestamp, so a time-series consumer needs a distinguishing key;

@@ -213,9 +213,10 @@ def run_replay_session(tmp_path, monkeypatch, session):
     return _extract_results(packets, retained_status), reconnects, closes
 
 
-def run_replay_session_subprocess(tmp_path, session):
+def run_replay_session_subprocess(tmp_path, session, *, timeout_s: float = 30.0):
     """Run one legacy replay session in a fresh Python interpreter subprocess."""
     broker = RecordingBroker().start()
+    proc = None
     try:
         spec_path = tmp_path / f"{session['name']}_spec.json"
         meta_path = tmp_path / f"{session['name']}_meta.json"
@@ -226,11 +227,20 @@ def run_replay_session_subprocess(tmp_path, session):
             [sys.executable, str(pathlib.Path(__file__).resolve()), str(spec_path)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        stdout, stderr = proc.communicate(timeout=30)
+        stdout, stderr = proc.communicate(timeout=timeout_s)
         assert proc.returncode == 0, f"child exited {proc.returncode}:\n{stdout}\n{stderr}"
         assert broker.wait_for(lambda p: p and packet_type(p[-1][1]) == 14), "no DISCONNECT"
         packets = broker.snapshot()
         retained_status = broker.retained("replay-site/retail-vision/status")
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        raise
     finally:
         broker.stop()
     meta = json.loads(meta_path.read_text())
@@ -263,6 +273,24 @@ def test_replay_rejects_regen_env(monkeypatch):
     monkeypatch.setenv("RETAIL_GOLDEN_REGEN", "1")
     with pytest.raises(pytest.fail.Exception, match="RETAIL_GOLDEN_REGEN is forbidden"):
         assert_regen_forbidden()
+
+
+def test_replay_subprocess_timeout_reaps_child(tmp_path, monkeypatch):
+    """PR-3a R2 Minor 1: TimeoutExpired must terminate and reap the child process."""
+    captured: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(10)"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        captured.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    sess = REPLAY_DATA["scenarios"]["process_restart_reset"]["sessions"][0]
+    with pytest.raises(subprocess.TimeoutExpired):
+        run_replay_session_subprocess(tmp_path, sess, timeout_s=0.05)
+    assert len(captured) == 1 and captured[0].poll() is not None
 
 
 def test_all_seven_scenarios_present():
