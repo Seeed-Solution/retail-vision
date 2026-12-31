@@ -140,15 +140,18 @@ void test_oexcl_and_cli_safety() {
              {g_bin, "--offline-export", g_tmp + "/c9.jsonl", "--ipc-fd", "-1", "--config", cfg}, {g_bin, "--max-seconds", "1", "--config", cfg}}) CHECK(run_subproc(av) == 2);
     CHECK(!exists(g_tmp + "/c9.jsonl"));
     const std::string dm = g_tmp + "/m.onnx"; write_text(dm, "x");
-    const std::string cp = R"({"backend":{"name":"cpu","model_path":")" + dm + R"(",)";
+    const std::string cp = R"({"backend":{"name":"cpu","model_path":")" + dm + R"(",)", sy = R"({"backend":{"name":"synthetic",)";
     const std::string m2_cfgs[] = {
         cp + R"("input":{"divide":"bad"}},)" + s1, cp + R"("intra_threads":"bad"},)" + s1, cp + R"("intra_threads":null},)" + s1,
-        cp + R"("model_sha256":1},)" + s1, R"({"backend":{"name":"cpu","model_path":null},)" + s1, R"({"backend":{"name":"synthetic","boxes":"bad"},)" + s1,
+        cp + R"("model_sha256":1},)" + s1, R"({"backend":{"name":"cpu","model_path":null},)" + s1, sy + R"("boxes":"bad"},)" + s1,
+        sy + R"("model_w":0},)" + s1, sy + R"("model_h":-1},)" + s1, sy + R"("infer_ms":-1},)" + s1,
+        cp + R"("intra_threads":18446744073709551615},)" + s1, sy + R"("boxes":18446744073709551615},)" + s1,
+        sy + R"("model_w":18446744073709551615},)" + s1, sy + R"("max_batch":18446744073709551615},)" + s1,
     };
-    for (int i = 0; i < 6; ++i) {
+    for (size_t i = 0; i < sizeof(m2_cfgs) / sizeof(m2_cfgs[0]); ++i) {
         const std::string mc = g_tmp + "/m2_" + std::to_string(i) + ".json", mo = g_tmp + "/m2o_" + std::to_string(i) + ".jsonl"; write_text(mc, m2_cfgs[i]);
-        int pp[2]; CHECK(::pipe(pp) == 0 && run_subproc({g_bin, "--offline-export", "-", "--config", mc}, pp[1]) == 2 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0);
-        ::close(pp[0]); ::close(pp[1]); CHECK(run_subproc({g_bin, "--offline-export", mo, "--config", mc}) == 2 && !exists(mo));
+        int pp[2]; char z = 0; CHECK(::pipe(pp) == 0 && run_subproc({g_bin, "--offline-export", "-", "--config", mc}, pp[1]) == 2 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0);
+        ::close(pp[1]); CHECK(::read(pp[0], &z, 1) == 0); ::close(pp[0]); CHECK(run_subproc({g_bin, "--offline-export", mo, "--config", mc}) == 2 && !exists(mo));
     }
     { int pp[2]; CHECK(::pipe(pp) == 0); vb::OfflineOps to; to.skip_sigmask = true; to.stdout_fd_override = pp[1];
       to.backend_factory = [](const std::string&, const std::string&, std::string&) -> std::unique_ptr<vb::Backend> { throw std::runtime_error("boom"); };
@@ -158,10 +161,9 @@ void test_oexcl_and_cli_safety() {
       write_text(sb0, R"({"backend":{"name":"synthetic","max_batch":0},"streams":[{"stream_id":"a","url":"synthetic://?frames=2&w=64&h=64"}]})");
       CHECK(::mkdir(pd.c_str(), 0755) == 0 && run_subproc({g_bin, "--parity", pd, "--config", sb0, "--frames", "2"}) == 0 && run_subproc({g_bin, "--offline-export", so, "--config", sb0}) == 0);
       auto sr = read_jsonl(so); validate_native_jsonl(sr, "synthetic_generated", true);
-      auto m1 = sr; m1[0]["model_input_hw"] = Json::array({1.5, 64}); CHECK(!is_native_jsonl_valid(m1, "synthetic_generated", true));
-      auto m2 = sr; m2.back()["preprocess"]["model_input_hw"] = Json::array({1.5, 64}); CHECK(!is_native_jsonl_valid(m2, "synthetic_generated", true));
-      auto m3 = sr; m3.back()["degenerate_boxes_dropped"] = -1; CHECK(!is_native_jsonl_valid(m3, "synthetic_generated", true));
-      auto m4 = sr; m4.back()["total_frames"] = -1; CHECK(!is_native_jsonl_valid(m4, "synthetic_generated", true)); }
+      auto m1 = sr; m1[0]["model_input_hw"] = Json::array({1.5, 64}); auto m2 = sr; m2.back()["preprocess"]["model_input_hw"] = Json::array({1.5, 64});
+      auto m3 = sr; m3.back()["degenerate_boxes_dropped"] = -1; auto m4 = sr; m4.back()["total_frames"] = -1;
+      for (const auto* m : {&m1, &m2, &m3, &m4}) CHECK(!is_native_jsonl_valid(*m, "synthetic_generated", true)); }
     std::printf("offline[2]: O_EXCL, M01 dev, M02 full-backend+throw, R3-M01/m01, m01 CLI+ot & m02 socket OK\n");
 }
 
