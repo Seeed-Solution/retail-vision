@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
@@ -23,6 +24,17 @@ bool is_non_video_elem(const char* n) {
     return n && (g_str_has_prefix(n, "audio/") || g_str_has_prefix(n, "text/") || g_str_has_prefix(n, "subtitle/") ||
                  g_str_has_prefix(n, "subpicture/") || g_str_has_prefix(n, "closedcaption/") ||
                  g_str_has_prefix(n, "application/x-subtitle") || !std::strcmp(n, "application/x-ssa") || !std::strcmp(n, "application/x-ass"));
+}
+bool is_container_caps(const GstCaps* caps) {
+    if (!caps || gst_caps_is_any(caps) || gst_caps_is_empty(caps) || gst_caps_get_size(caps) != 1) return true;
+    const GstStructure* s = gst_caps_get_structure(caps, 0);
+    const char* n = gst_structure_get_name(s);
+    if (!n) return false;
+    if (!std::strcmp(n, "video/mpeg")) { gboolean sys = FALSE; return gst_structure_get_boolean(s, "systemstream", &sys) && sys; }
+    return !std::strcmp(n, "video/quicktime") || !std::strcmp(n, "video/x-matroska") || !std::strcmp(n, "video/webm") ||
+           !std::strcmp(n, "video/mpegts") || !std::strcmp(n, "video/x-msvideo") || !std::strcmp(n, "video/x-flv") ||
+           !std::strcmp(n, "video/x-ms-asf") || !std::strcmp(n, "application/ogg") || !std::strcmp(n, "application/mxf") ||
+           !std::strcmp(n, "application/x-id3");
 }
 void attach_fakesink(GstElement* pipe, GstPad* pad) {
     GstElement* fs = gst_element_factory_make("fakesink", nullptr); if (!fs) return;
@@ -56,13 +68,18 @@ OfflineReadStatus check_end_state(GstElement* pipe, GstElement* sink, const std:
     return OfflineReadStatus::Timeout;
 }
 }  // namespace
+bool gst_offline_check_pts(GstBuffer* buf, int64_t prev_pts, int64_t& pts_ns, std::string& err) {
+    const GstClockTime pts = GST_BUFFER_PTS(buf);
+    if (!GST_CLOCK_TIME_IS_VALID(pts) || pts > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) { err = "invalid media PTS"; return false; }
+    pts_ns = static_cast<int64_t>(pts);
+    if (prev_pts >= 0 && pts_ns < prev_pts) { err = "backward media PTS"; return false; }
+    return true;
+}
 bool gst_offline_extract_rgb(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) {
     GstCaps* caps = gst_sample_get_caps(s); GstBuffer* buf = gst_sample_get_buffer(s); GstVideoInfo info;
     if (!caps || !buf || !gst_video_info_from_caps(&info, caps)) { err = "invalid sample"; return false; }
-    const GstClockTime pts = GST_BUFFER_PTS(buf);
-    if (!GST_CLOCK_TIME_IS_VALID(pts) || pts > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) { err = "invalid media PTS"; return false; }
-    const int64_t pts_ns = static_cast<int64_t>(pts);
-    if (prev_pts >= 0 && pts_ns < prev_pts) { err = "backward media PTS"; return false; }
+    int64_t pts_ns = -1;
+    if (!gst_offline_check_pts(buf, prev_pts, pts_ns, err)) return false;
     GstVideoFrame vf; if (!gst_video_frame_map(&vf, &info, buf, GST_MAP_READ)) { err = "frame map failed"; return false; }
     const int w = static_cast<int>(GST_VIDEO_INFO_WIDTH(&info)), h = static_cast<int>(GST_VIDEO_INFO_HEIGHT(&info));
     const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0); const size_t row = w > 0 ? static_cast<size_t>(w) * 3 : 0;
@@ -111,10 +128,24 @@ void close_pad_state(const std::shared_ptr<PadState>& st, GstElement*& pipeline,
     if (sink) { gst_object_unref(sink); sink = nullptr; }
     if (in_fd >= 0) { ::close(in_fd); in_fd = -1; }
 }
+GstElement* gst_offline_make_file_src(int in_fd, std::string& err) {
+    struct stat st{};
+    if (in_fd < 0 || ::fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) { err = "offline source requires pre-opened regular fd"; return nullptr; }
+    const std::string loc = "/proc/self/fd/" + std::to_string(in_fd);
+    if (::access(loc.c_str(), R_OK) != 0) { err = "offline source cannot access " + loc; return nullptr; }
+    GstElement* src = gst_element_factory_make("filesrc", nullptr);
+    if (!src) { err = "GStreamer element unavailable: filesrc"; return nullptr; }
+    g_object_set(src, "location", loc.c_str(), nullptr);
+    return src;
+}
 gboolean gst_offline_autoplug_continue(GstElement*, GstPad*, GstCaps* caps, gpointer ud) {
     CallbackGuard guard(*static_cast<std::shared_ptr<PadState>*>(ud)); if (!guard) return FALSE;
     if (!caps || gst_caps_is_any(caps) || gst_caps_is_empty(caps) || !gst_caps_is_fixed(caps)) return TRUE;
     return is_non_video_elem(gst_structure_get_name(gst_caps_get_structure(caps, 0))) ? FALSE : TRUE;
+}
+gboolean gst_offline_autoplug_continue_demux(GstElement*, GstPad*, GstCaps* caps, gpointer ud) {
+    CallbackGuard guard(*static_cast<std::shared_ptr<PadState>*>(ud)); if (!guard) return FALSE;
+    return is_container_caps(caps) ? TRUE : FALSE;
 }
 void gst_offline_pad_added(GstElement*, GstPad* pad, gpointer ud) {
     auto st = *static_cast<std::shared_ptr<PadState>*>(ud); CallbackGuard guard(st); if (!guard) return;
@@ -133,6 +164,35 @@ void gst_offline_pad_added(GstElement*, GstPad* pad, gpointer ud) {
     }
     if (pipe) attach_fakesink(pipe, pad);
 }
+void gst_offline_pad_added_hw_parse(GstElement*, GstPad* pad, gpointer ud) {
+    auto st = *static_cast<std::shared_ptr<PadState>*>(ud); CallbackGuard guard(st); if (!guard) return;
+    GstCaps* caps = gst_pad_get_current_caps(pad); if (!caps) caps = gst_pad_query_caps(pad, nullptr);
+    std::string sname;
+    if (caps && gst_caps_get_size(caps) > 0) if (const char* n = gst_structure_get_name(gst_caps_get_structure(caps, 0))) sname = n;
+    if (caps) gst_caps_unref(caps);
+    const char* pname = (sname == "video/x-h264") ? "h264parse" : (sname == "video/x-h265" ? "h265parse" : nullptr);
+    const bool is_vid = g_str_has_prefix(sname.c_str(), "video/") || g_str_has_prefix(sname.c_str(), "image/");
+    bool claimed = false; GstElement *target = nullptr, *pipe = nullptr;
+    { std::lock_guard<std::mutex> lk(st->pad_mu); if (st->closing) return; pipe = st->pipeline; target = st->video_target;
+      if (pname && !st->video_claimed && target) st->video_claimed = st->video_linking = claimed = true;
+      else if (is_vid && !pname && !st->video_claimed && st->fatal_err.empty()) { st->fatal_err = "unsupported video codec for hardware decode: " + sname; st->cv.notify_all(); } }
+    if (claimed) {
+        std::string lerr; bool ok = false;
+        GstElement* parser = gst_element_factory_make(pname, nullptr);
+        if (!parser) lerr = std::string("GStreamer element unavailable: ") + pname;
+        else if (!gst_bin_add(GST_BIN(pipe), parser)) { gst_object_unref(parser); lerr = std::string("failed to add ") + pname; }
+        else if (!gst_element_link(parser, target)) { gst_bin_remove(GST_BIN(pipe), parser); lerr = std::string("failed to link ") + pname + " to decoder"; }
+        else {
+            gst_element_sync_state_with_parent(parser); GstPadLinkReturn lr = GST_PAD_LINK_REFUSED;
+            if (GstPad* sp = gst_element_get_static_pad(parser, "sink")) { if (!gst_pad_is_linked(sp)) lr = gst_pad_link(pad, sp); gst_object_unref(sp); }
+            if (lr == GST_PAD_LINK_OK) ok = true; else lerr = std::string("failed to link video pad to ") + pname;
+        }
+        std::lock_guard<std::mutex> lk(st->pad_mu); st->video_linking = false;
+        if (ok) st->video_linked = true; else if (st->fatal_err.empty()) st->fatal_err = lerr;
+        st->cv.notify_all(); return;
+    }
+    if (pipe) attach_fakesink(pipe, pad);
+}
 void gst_offline_no_more_pads(GstElement*, gpointer ud) {
     auto st = *static_cast<std::shared_ptr<PadState>*>(ud); CallbackGuard guard(st); if (!guard) return;
     if (st->hook_before_no_more_pads_wait) st->hook_before_no_more_pads_wait();
@@ -141,15 +201,23 @@ void gst_offline_no_more_pads(GstElement*, gpointer ud) {
     if (!st->closing && !st->video_linked && st->fatal_err.empty()) st->fatal_err = "no video stream found in media";
     st->cv.notify_all();
 }
+bool gst_offline_connect_demux(const std::shared_ptr<PadState>& st, GstElement* dec, bool hw) {
+    return connect_pad_signal(st, dec, "autoplug-continue", G_CALLBACK(hw ? gst_offline_autoplug_continue_demux : gst_offline_autoplug_continue)) &&
+           connect_pad_signal(st, dec, "pad-added", G_CALLBACK(hw ? gst_offline_pad_added_hw_parse : gst_offline_pad_added)) &&
+           connect_pad_signal(st, dec, "no-more-pads", G_CALLBACK(gst_offline_no_more_pads));
+}
 bool gst_offline_open_loop(GstElement* pipe, GstElement* sink, const std::shared_ptr<PadState>& st,
-                           const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, int64_t& prev_pts, std::string& err) {
+                           const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, int64_t& prev_pts,
+                           std::string& err, const GstSampleExtractor& extract) {
     if (gst_element_set_state(pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
         bool eos = false; if (!drain_bus(pipe, eos, err)) err = "pipeline failed to enter PLAYING"; return false;
     }
     for (;;) {
         if (stop && stop()) return false;
         if (GstSample* s = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 50 * GST_MSECOND)) {
-            OfflineFrame f; const bool ok = gst_offline_extract_rgb(s, 0, -1, f, err); gst_sample_unref(s);
+            OfflineFrame f;
+            const bool ok = extract ? extract(s, 0, -1, f, err) : gst_offline_extract_rgb(s, 0, -1, f, err);
+            gst_sample_unref(s);
             if (!ok || pad_fatal(st, err)) return false;
             std::lock_guard<std::mutex> lk(st->pad_mu); if (!st->video_linked) { err = "video pad not linked"; return false; }
             prev_pts = f.media_pts_ns; first = std::move(f); return true;
@@ -161,7 +229,7 @@ bool gst_offline_open_loop(GstElement* pipe, GstElement* sink, const std::shared
 }
 OfflineReadStatus gst_offline_read_loop(GstElement* pipe, GstElement* sink, const std::shared_ptr<PadState>& st, int timeout_ms,
                                         const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, uint64_t& next_pidx,
-                                        int64_t& prev_pts, OfflineFrame& out, std::string& err) {
+                                        int64_t& prev_pts, OfflineFrame& out, std::string& err, const GstSampleExtractor& extract) {
     if (stop && stop()) return OfflineReadStatus::Cancelled;
     if (first) { out = std::move(*first); first.reset(); return OfflineReadStatus::Frame; }
     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
@@ -169,8 +237,9 @@ OfflineReadStatus gst_offline_read_loop(GstElement* pipe, GstElement* sink, cons
         if (stop && stop()) return OfflineReadStatus::Cancelled;
         const int slice = static_cast<int>(std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(dl - std::chrono::steady_clock::now()).count(), 1, 50));
         if (GstSample* s = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), static_cast<GstClockTime>(slice) * GST_MSECOND)) {
-            const bool ok = gst_offline_extract_rgb(s, next_pidx, prev_pts, out, err); gst_sample_unref(s);
-            if (!ok) return OfflineReadStatus::Error;
+            const bool ok = extract ? extract(s, next_pidx, prev_pts, out, err) : gst_offline_extract_rgb(s, next_pidx, prev_pts, out, err);
+            gst_sample_unref(s);
+            if (!ok || pad_fatal(st, err)) return OfflineReadStatus::Error;
             prev_pts = out.media_pts_ns; ++next_pidx; return OfflineReadStatus::Frame;
         }
         if (stop && stop()) return OfflineReadStatus::Cancelled;
@@ -178,4 +247,17 @@ OfflineReadStatus gst_offline_read_loop(GstElement* pipe, GstElement* sink, cons
         if (std::chrono::steady_clock::now() >= dl) return OfflineReadStatus::Timeout;
     }
 }
+bool GstOfflineBase::open(const OfflineStopCheck& stop, std::string& err) {
+    if (!pipeline_ || !sink_) { err = "pipeline not built"; return false; }
+    next_pidx_ = 1; prev_pts_ns_ = -1; first_frame_.reset();
+    auto ext = [this](GstSample* s, uint64_t p, int64_t prev, OfflineFrame& o, std::string& e) { return extract_sample(s, p, prev, o, e); };
+    if (!gst_offline_open_loop(pipeline_, sink_, pad_state_, stop, first_frame_, prev_pts_ns_, err, ext)) { close(); return false; }
+    return true;
+}
+OfflineReadStatus GstOfflineBase::read(OfflineFrame& out, int ms, const OfflineStopCheck& stop, std::string& err) {
+    if (!pipeline_ || !sink_) { err = "pipeline closed"; return OfflineReadStatus::Error; }
+    auto ext = [this](GstSample* s, uint64_t p, int64_t prev, OfflineFrame& o, std::string& e) { return extract_sample(s, p, prev, o, e); };
+    return gst_offline_read_loop(pipeline_, sink_, pad_state_, ms, stop, first_frame_, next_pidx_, prev_pts_ns_, out, err, ext);
+}
+void GstOfflineBase::close() { first_frame_.reset(); close_pad_state(pad_state_, pipeline_, sink_, in_fd_); pad_state_.reset(); }
 }  // namespace vb

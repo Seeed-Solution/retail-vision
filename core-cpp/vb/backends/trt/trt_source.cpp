@@ -1,6 +1,8 @@
 // Jetson NVDEC source adapted from fall-detection@5af128d (Apache-2.0).
 // Modified for BGRx->compact BGR888 FrameBuf; no OpenCV and no zero-copy claim.
 #include "trt_source.h"
+#include "sources/gst_offline_util.h"
+#include "sources/gst_source.h"
 #include "vb/json.h"
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
@@ -10,6 +12,7 @@
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <optional>
 namespace vb { namespace {
 double mono(){using namespace std::chrono;return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();}
 double wall(){using namespace std::chrono;return duration<double,std::milli>(system_clock::now().time_since_epoch()).count();}
@@ -30,4 +33,58 @@ private:
 }; struct Init{Init(){gst_init(nullptr,nullptr);}};
 }
 std::unique_ptr<FrameSource>make_trt_source(const StreamSpec&s,std::string&e){static Init i;auto p=std::make_unique<NvSource>(s);if(!p->prepare(e))return nullptr;return p;}
+
+namespace {
+bool extract_trt_bgrx_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) {
+    GstCaps* caps = gst_sample_get_caps(s); GstBuffer* buf = gst_sample_get_buffer(s); GstVideoInfo info{};
+    if (!caps || !buf || !gst_video_info_from_caps(&info, caps)) { err = "trt offline: invalid sample"; return false; }
+    int64_t pts_ns = -1; if (!gst_offline_check_pts(buf, prev_pts, pts_ns, err)) return false;
+    if (GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_BGRx) { err = "trt offline: expected BGRx"; return false; }
+    GstVideoFrame vf; if (!gst_video_frame_map(&vf, &info, buf, GST_MAP_READ)) { err = "trt offline: BGRx map failed"; return false; }
+    const int w = static_cast<int>(GST_VIDEO_INFO_WIDTH(&info)), h = static_cast<int>(GST_VIDEO_INFO_HEIGHT(&info));
+    const int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vf, 0); const size_t row = w > 0 ? static_cast<size_t>(w) * 3 : 0;
+    if (w <= 0 || h <= 0 || w > kGstMaxDim || h > kGstMaxDim || stride < w * 4 || row == 0 || static_cast<size_t>(h) > kGstMaxFrameBytes / row) {
+        gst_video_frame_unmap(&vf); err = "trt offline: BGRx geometry out of bounds"; return false;
+    }
+    auto pix = std::make_shared<std::vector<uint8_t>>(row * static_cast<size_t>(h));
+    const auto* src = static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf, 0));
+    for (int y = 0; y < h; ++y) {
+        uint8_t* dr = pix->data() + static_cast<size_t>(y) * row;
+        const uint8_t* sr = src + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = 0; x < w; ++x) { dr[x * 3] = sr[x * 4]; dr[x * 3 + 1] = sr[x * 4 + 1]; dr[x * 3 + 2] = sr[x * 4 + 2]; }
+    }
+    gst_video_frame_unmap(&vf);
+    out = OfflineFrame{}; out.buf.seq = pidx; out.buf.w = out.buf.full_w = out.orig_w = w; out.buf.h = out.buf.full_h = out.orig_h = h;
+    out.buf.stride = out.buf.full_stride = w * 3; out.buf.fmt = PixFmt::BGR888; out.buf.mem = Mem::Host;
+    out.buf.host = out.buf.full_host = pix->data(); out.buf.hold = std::move(pix);
+    out.media_pts_ns = pts_ns; out.presentation_index = pidx; return true;
+}
+class TrtOfflineSource final : public GstOfflineBase {
+public:
+    bool build(int in_fd, std::string& err) {
+        GstElement* e[6] = {};
+        if (!(e[0] = gst_offline_make_file_src(in_fd, err))) return false;
+        const char* nm[5] = {"decodebin", "nvv4l2decoder", "nvvidconv", "capsfilter", "appsink"};
+        for (int i = 0; i < 5; ++i) if (!(e[i + 1] = gst_element_factory_make(nm[i], nullptr))) {
+            err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
+        }
+        GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGRx", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
+        g_object_set(e[4], "caps", caps, nullptr); gst_caps_unref(caps);
+        g_object_set(e[5], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);
+        if (!(pipeline_ = gst_pipeline_new("vb-offline-nvdec"))) { err = "gst_pipeline_new failed"; for (GstElement* x : e) gst_object_unref(x); return false; }
+        gst_bin_add_many(GST_BIN(pipeline_), e[0], e[1], e[2], e[3], e[4], e[5], nullptr);
+        if (!gst_element_link(e[0], e[1]) || !gst_element_link_many(e[2], e[3], e[4], e[5], nullptr)) { err = "failed to link NVDEC offline pipeline"; close(); return false; }
+        sink_ = GST_ELEMENT(gst_object_ref(e[5]));
+        pad_state_ = std::make_shared<PadState>(); pad_state_->pipeline = pipeline_; pad_state_->video_target = e[2];
+        if (!gst_offline_connect_demux(pad_state_, e[1], true)) { err = "signal connect failed"; close(); return false; }
+        in_fd_ = in_fd; return true;  // single-owner takeover only after full pipeline build succeeds
+    }
+    const char* decode_path() const override { return "nvdec"; }
+protected:
+    bool extract_sample(GstSample* s, uint64_t p, int64_t prev, OfflineFrame& o, std::string& e) override { return extract_trt_bgrx_sample(s, p, prev, o, e); }
+};
+}  // namespace
+std::unique_ptr<OfflineSource> make_trt_offline_source(const OfflineSourceSpec& s, std::string& err) {
+    static Init i; auto p = std::make_unique<TrtOfflineSource>(); if (!p->build(s.in_fd, err)) { p->close(); return nullptr; } return p;
+}
 }

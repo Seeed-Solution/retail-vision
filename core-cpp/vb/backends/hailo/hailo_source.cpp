@@ -9,7 +9,9 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -18,6 +20,7 @@
 #include <utility>
 
 #include "runtime_config.h"
+#include "sources/gst_offline_util.h"
 #include "sources/gst_source.h"
 
 namespace vb {
@@ -304,6 +307,88 @@ std::unique_ptr<FrameSource> make_hailo_source(const StreamSpec& s,
     // without entering PLAYING; Runtime owns open() under deadline/cancel (M2).
     if (!src->preflight(err)) return nullptr;
     return src;
+}
+
+namespace {
+int py_round_int(float v) {
+    const float f = std::floor(v), r = v - f;
+    return r > 0.5f ? static_cast<int>(f) + 1 : (r < 0.5f ? static_cast<int>(f) : ((static_cast<int>(f) % 2 == 0) ? static_cast<int>(f) : static_cast<int>(f) + 1));
+}
+std::shared_ptr<std::vector<uint8_t>> letterbox_rgb_u8(const uint8_t* src, int sw, int sh, int stride, const LetterboxGeom& g) {
+    const int mw = g.model_w, mh = g.model_h, iw0 = static_cast<int>(g.pad_x), ih0 = static_cast<int>(g.pad_y);
+    const int iw = py_round_int(static_cast<float>(sw) * g.scale), ih = py_round_int(static_cast<float>(sh) * g.scale);
+    auto out = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(mw) * mh * 3, static_cast<uint8_t>(114));
+    for (int y = ih0; y < std::min(mh, ih0 + ih); ++y) {
+        if (y < 0) continue;
+        const float sy = (y - ih0 + 0.5f) / g.scale - 0.5f;
+        int y0 = static_cast<int>(std::floor(sy)); float fy = sy - y0;
+        if (y0 < 0) { y0 = 0; fy = 0.0f; } else if (y0 > sh - 1) { y0 = sh - 1; fy = 0.0f; }
+        const int y1 = std::min(y0 + 1, sh - 1); uint8_t* drow = out->data() + static_cast<size_t>(y) * mw * 3;
+        for (int x = iw0; x < std::min(mw, iw0 + iw); ++x) {
+            if (x < 0) continue;
+            const float sx = (x - iw0 + 0.5f) / g.scale - 0.5f;
+            int x0 = static_cast<int>(std::floor(sx)); float fx = sx - x0;
+            if (x0 < 0) { x0 = 0; fx = 0.0f; } else if (x0 > sw - 1) { x0 = sw - 1; fx = 0.0f; }
+            const int x1 = std::min(x0 + 1, sw - 1);
+            const uint8_t *p00 = src + static_cast<size_t>(y0) * stride + x0 * 3, *p01 = src + static_cast<size_t>(y0) * stride + x1 * 3;
+            const uint8_t *p10 = src + static_cast<size_t>(y1) * stride + x0 * 3, *p11 = src + static_cast<size_t>(y1) * stride + x1 * 3;
+            for (int c = 0; c < 3; ++c) {
+                const float v = (p00[c] * (1.0f - fx) + p01[c] * fx) * (1.0f - fy) + (p10[c] * (1.0f - fx) + p11[c] * fx) * fy;
+                drow[x * 3 + c] = static_cast<uint8_t>(std::clamp<long>(std::lround(v), 0, 255));
+            }
+        }
+    }
+    return out;
+}
+class HailoOfflineSource final : public GstOfflineBase {
+public:
+    bool build(const OfflineSourceSpec& spec, std::string& err) {
+        if (spec.model_w <= 0 || spec.model_h <= 0 || spec.model_w > kGstMaxDim || spec.model_h > kGstMaxDim) { err = "hailo offline source requires positive model_w/model_h"; return false; }
+        model_w_ = spec.model_w; model_h_ = spec.model_h;
+        GstElement* e[5] = {};
+        if (!(e[0] = gst_offline_make_file_src(spec.in_fd, err))) return false;
+        const char* nm[4] = {"decodebin", "videoconvert", "capsfilter", "appsink"};
+        for (int i = 0; i < 4; ++i) if (!(e[i + 1] = gst_element_factory_make(nm[i], nullptr))) {
+            err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
+        }
+        GstCaps* oc = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                                          "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
+        g_object_set(e[3], "caps", oc, nullptr); gst_caps_unref(oc);
+        g_object_set(e[4], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);
+        if (!(pipeline_ = gst_pipeline_new("vb-offline-hailo"))) { err = "gst_pipeline_new failed"; for (GstElement* x : e) gst_object_unref(x); return false; }
+        gst_bin_add_many(GST_BIN(pipeline_), e[0], e[1], e[2], e[3], e[4], nullptr);
+        if (!gst_element_link(e[0], e[1]) || !gst_element_link_many(e[2], e[3], e[4], nullptr)) { err = "failed to link hailo offline pipeline"; close(); return false; }
+        sink_ = GST_ELEMENT(gst_object_ref(e[4]));
+        pad_state_ = std::make_shared<PadState>(); pad_state_->pipeline = pipeline_; pad_state_->video_target = e[2];
+        if (!gst_offline_connect_demux(pad_state_, e[1], false)) { err = "signal connect failed"; close(); return false; }
+        in_fd_ = spec.in_fd; return true;  // single-owner takeover only after full pipeline build succeeds
+    }
+    const char* decode_path() const override { return "sw"; }
+protected:
+    bool extract_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) override {
+        GstCaps* caps = gst_sample_get_caps(s); GstVideoInfo vi{};
+        if (!caps || !gst_video_info_from_caps(&vi, caps)) { err = "hailo offline: invalid sample caps"; return false; }
+        if (vi.par_n != 1 || vi.par_d != 1) { err = "hailo offline: non-square pixel-aspect-ratio"; return false; }
+        OfflineFrame raw;
+        if (!gst_offline_extract_rgb(s, pidx, prev_pts, raw, err)) return false;
+        const LetterboxGeom g = LetterboxGeom::fit(raw.orig_w, raw.orig_h, model_w_, model_h_, Align::Center);
+        if (py_round_int(static_cast<float>(raw.orig_w) * g.scale) < 1 || py_round_int(static_cast<float>(raw.orig_h) * g.scale) < 1) {
+            err = "hailo offline: scaled letterbox dimension collapsed to 0"; return false;
+        }
+        auto lb = letterbox_rgb_u8(raw.buf.host, raw.orig_w, raw.orig_h, raw.buf.stride, g);
+        out = OfflineFrame{}; out.orig_w = raw.orig_w; out.orig_h = raw.orig_h;
+        out.media_pts_ns = raw.media_pts_ns; out.presentation_index = pidx;
+        out.buf.seq = pidx; out.buf.w = out.buf.full_w = model_w_; out.buf.h = out.buf.full_h = model_h_;
+        out.buf.stride = out.buf.full_stride = model_w_ * 3; out.buf.fmt = PixFmt::RGB888; out.buf.mem = Mem::Host;
+        out.buf.host = out.buf.full_host = lb->data(); out.buf.hold = std::move(lb);
+        out.buf.letterboxed = true; out.buf.geom = g; return true;
+    }
+private:
+    int model_w_ = 0, model_h_ = 0;
+};
+}  // namespace
+std::unique_ptr<OfflineSource> make_hailo_offline_source(const OfflineSourceSpec& s, std::string& err) {
+    static GstInit init; auto src = std::make_unique<HailoOfflineSource>(); if (!src->build(s, err)) { src->close(); return nullptr; } return src;
 }
 
 }  // namespace vb

@@ -21,18 +21,39 @@ struct PadState {
     std::vector<SignalBinding> signals; std::vector<ProbeBinding> probes;
     std::function<void()> hook_before_enter, hook_after_dynamic_register, hook_before_no_more_pads_wait;
 };
+using GstSampleExtractor = std::function<bool(GstSample*, uint64_t, int64_t, OfflineFrame&, std::string&)>;
 void destroy_pad_state_closure(gpointer data, GClosure*);
 void destroy_pad_state_probe(gpointer data);
 bool connect_pad_signal(const std::shared_ptr<PadState>& st, GstElement* elem, const char* sig, GCallback cb);
 bool add_pad_probe_tracked(const std::shared_ptr<PadState>& st, GstPad* pad, GstPadProbeType mask, GstPadProbeCallback cb);
 void close_pad_state(const std::shared_ptr<PadState>& st, GstElement*& pipeline, GstElement*& sink, int& in_fd);
+GstElement* gst_offline_make_file_src(int in_fd, std::string& err);
 gboolean gst_offline_autoplug_continue(GstElement*, GstPad*, GstCaps* caps, gpointer ud);
+gboolean gst_offline_autoplug_continue_demux(GstElement*, GstPad*, GstCaps* caps, gpointer ud);
 void gst_offline_pad_added(GstElement*, GstPad* pad, gpointer ud);
+void gst_offline_pad_added_hw_parse(GstElement*, GstPad* pad, gpointer ud);
 void gst_offline_no_more_pads(GstElement*, gpointer ud);
+bool gst_offline_connect_demux(const std::shared_ptr<PadState>& st, GstElement* decodebin, bool hw_parse);
+bool gst_offline_check_pts(GstBuffer* buf, int64_t prev_pts, int64_t& pts_ns, std::string& err);
 bool gst_offline_extract_rgb(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err);
 bool gst_offline_open_loop(GstElement* pipeline, GstElement* sink, const std::shared_ptr<PadState>& st,
-                           const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, int64_t& prev_pts, std::string& err);
+                           const OfflineStopCheck& stop, std::optional<OfflineFrame>& first, int64_t& prev_pts,
+                           std::string& err, const GstSampleExtractor& extract = {});
 OfflineReadStatus gst_offline_read_loop(GstElement* pipeline, GstElement* sink, const std::shared_ptr<PadState>& st,
                                         int timeout_ms, const OfflineStopCheck& stop, std::optional<OfflineFrame>& first,
-                                        uint64_t& next_pidx, int64_t& prev_pts, OfflineFrame& out, std::string& err);
+                                        uint64_t& next_pidx, int64_t& prev_pts, OfflineFrame& out, std::string& err,
+                                        const GstSampleExtractor& extract = {});
+class GstOfflineBase : public OfflineSource {
+public:
+    ~GstOfflineBase() override { close(); }
+    bool open(const OfflineStopCheck& stop, std::string& err) override;
+    OfflineReadStatus read(OfflineFrame& out, int ms, const OfflineStopCheck& stop, std::string& err) override;
+    void close() override;
+    const char* pts_source() const override { return "media_pts"; }
+protected:
+    virtual bool extract_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) = 0;
+    int in_fd_ = -1; GstElement *pipeline_ = nullptr, *sink_ = nullptr;
+    std::shared_ptr<PadState> pad_state_; std::optional<OfflineFrame> first_frame_;
+    uint64_t next_pidx_ = 1; int64_t prev_pts_ns_ = -1;
+};
 }  // namespace vb

@@ -24,6 +24,8 @@
 // while the box and keypoint planes decoded to garbage, which is what the
 // M2.3 parity run measured.
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -154,6 +156,12 @@ public:
                 err = "hailo backend requires tightly packed RGB rows";
                 return -1;
             }
+            if (f.letterboxed && (!std::isfinite(f.geom.scale) || !(f.geom.scale > 0.0f) ||
+                                  f.geom.src_w <= 0 || f.geom.src_h <= 0 ||
+                                  f.geom.model_w != model_w_ || f.geom.model_h != model_h_)) {
+                err = "hailo backend: invalid letterbox geometry on frame";
+                return -1;
+            }
             batch[i].stream = static_cast<int>(i);
             batch[i].seq = f.seq;
             batch[i].rgb.assign(f.host, f.host + input_bytes);
@@ -177,8 +185,10 @@ public:
                 err = "hailo backend requires backend.decoder (yolo_pose)";
                 return -1;
             }
-            res.geom = LetterboxGeom::fit(model_w_, model_h_, model_w_, model_h_,
-                                          Align::Center);
+            res.geom = frames[i]->letterboxed
+                           ? frames[i]->geom
+                           : LetterboxGeom::fit(model_w_, model_h_, model_w_, model_h_,
+                                                Align::Center);
             res.preprocess_ms = static_cast<float>(t1 - t0);
             res.inference_ms = static_cast<float>(t2 - t1);
             res.postprocess_ms = static_cast<float>(now_ms() - t2);
@@ -193,6 +203,58 @@ private:
     FrameViews views_;  // per-context scratch (one context per worker thread)
 };
 
+struct HailoParsedCfg {
+    std::string model_path, want_sha, dec = "yolo_pose", decoder_json = R"({"type":"yolo_pose","keypoints":17})";
+    BatchConfig batch{BatchMode::Auto, 1}; int streams = 1, batch_wait_ms = 20, max_contexts = 1;
+    hailo_source::RtspSettings rtsp{};
+};
+bool parse_hailo_config(const Json& j, HailoParsedCfg& out, std::string& err, bool check_dec = true) {
+    if (!j.is_object()) { err = "hailo backend config must be object"; return false; }
+    if (auto mp = j.find("model_path"); mp == j.end() || !mp->is_string() || mp->get<std::string>().empty()) { err = "hailo backend requires backend.model_path"; return false; }
+    else out.model_path = mp->get<std::string>();
+    if (auto sh = j.find("model_sha256"); sh != j.end() && !sh->is_null()) {
+        if (!sh->is_string()) { err = "backend.model_sha256 must be string"; return false; }
+        out.want_sha = sh->get<std::string>();
+        if (!out.want_sha.empty() && !is_sha256_hex(out.want_sha)) { err = "backend.model_sha256 must be 64 hex characters"; return false; }
+    }
+    if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
+        if (!dj->is_object()) { err = "backend.decoder must be object"; return false; }
+        if (!dj->empty()) {
+            if (auto t = dj->find("type"); t != dj->end()) { if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; } out.dec = t->get<std::string>(); }
+            out.decoder_json = dj->dump(); if (check_dec && !make_decoder(out.decoder_json, err)) return false;
+        }
+    }
+    auto i_in = [](const Json& v, int64_t lo, int64_t hi, int& o) {
+        if (!v.is_number_integer()) return false;
+        if (v.is_number_unsigned()) { uint64_t u = v.get<uint64_t>(); if (u > static_cast<uint64_t>(hi)) return false; o = static_cast<int>(u); return o >= lo; }
+        int64_t s = v.get<int64_t>(); if (s < lo || s > hi) return false; o = static_cast<int>(s); return true;
+    };
+    if (auto bj = j.find("batch"); bj != j.end() && !bj->is_null()) {
+        if (!bj->is_object()) { err = "backend.batch must be object"; return false; }
+        if (auto mj = bj->find("mode"); mj != bj->end() && !mj->is_null()) {
+            if (!mj->is_string()) { err = "backend.batch.mode must be string"; return false; }
+            try { out.batch = parseBatchMode(mj->get<std::string>()); } catch (const std::exception& e) { err = std::string("backend.batch.mode: ") + e.what(); return false; }
+        }
+        if (auto sj = bj->find("streams"); sj != bj->end() && !sj->is_null() && !i_in(*sj, 1, 64, out.streams)) { err = "backend.batch.streams must be in 1..64"; return false; }
+        if (auto wj = bj->find("wait_ms"); wj != bj->end() && !wj->is_null() && !i_in(*wj, 0, 1000, out.batch_wait_ms)) { err = "backend.batch.wait_ms must be in 0..1000"; return false; }
+    }
+    if (auto rj = j.find("rtsp"); rj != j.end() && !rj->is_null()) {
+        if (!rj->is_object()) { err = "backend.rtsp must be object"; return false; }
+        if (auto lj = rj->find("latency_ms"); lj != rj->end() && !lj->is_null() && !i_in(*lj, 0, INT_MAX, out.rtsp.latency_ms)) { err = "backend.rtsp.latency_ms must be >= 0"; return false; }
+        if (auto drj = rj->find("drop_on_latency"); drj != rj->end() && !drj->is_null()) {
+            if (!drj->is_boolean()) { err = "backend.rtsp.drop_on_latency must be boolean"; return false; }
+            out.rtsp.drop_on_latency = drj->get<bool>();
+        }
+        if (auto cj = rj->find("codec"); cj != rj->end() && !cj->is_null()) {
+            if (!cj->is_string()) { err = "backend.rtsp.codec must be string"; return false; }
+            out.rtsp.codec = cj->get<std::string>();
+        }
+    }
+    try { out.rtsp.validate(); } catch (const std::exception& e) { err = std::string("backend.rtsp: ") + e.what(); return false; }
+    if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null() && !i_in(*mc, 1, 64, out.max_contexts)) { err = "backend.max_contexts must be in 1..64"; return false; }
+    return true;
+}
+
 class HailoBackend : public Backend {
 public:
     explicit HailoBackend(const std::string& json, std::string& err) {
@@ -203,90 +265,17 @@ public:
             err = std::string("hailo backend json: ") + e.what();
             return;
         }
-        if (!j.contains("model_path")) {
-            err = "hailo backend requires backend.model_path";
-            return;
-        }
-        model_path_ = j.at("model_path").get<std::string>();
-        const std::string want_sha = j.value("model_sha256", std::string());
-        if (!want_sha.empty() && !is_sha256_hex(want_sha)) {
-            err = "backend.model_sha256 must be 64 hex characters";
-            return;
-        }
-
-        auto dj = j.find("decoder");
-        if (dj != j.end() && dj->is_object() && !dj->empty()) {
-            decoder_ = make_decoder(dj->dump(), err);
-            if (!decoder_) return;
-        } else {
-            // The pose HEF family this backend validates is yolo_pose.
-            decoder_ = make_decoder(R"({"type":"yolo_pose","keypoints":17})", err);
-            if (!decoder_) return;
-        }
-
-        // Batch policy (copied from fall): mode + stream count decide the
-        // configured HEF batch, which is also Caps.max_batch.
-        BatchConfig batch{BatchMode::Auto, 1};
-        int streams = 1;
-        batch_wait_ms_ = 20;
-        auto bj = j.find("batch");
-        if (bj != j.end() && bj->is_object()) {
-            const std::string mode = bj->value("mode", std::string("auto"));
-            try {
-                batch = parseBatchMode(mode);
-            } catch (const std::exception& e) {
-                err = std::string("backend.batch.mode: ") + e.what();
-                return;
-            }
-            if (bj->contains("streams")) {
-                const int64_t v = bj->at("streams").get<int64_t>();
-                if (v < 1 || v > 64) {
-                    err = "backend.batch.streams must be in 1..64";
-                    return;
-                }
-                streams = static_cast<int>(v);
-            }
-            if (bj->contains("wait_ms")) {
-                const int64_t v = bj->at("wait_ms").get<int64_t>();
-                if (v < 0 || v > 1000) {
-                    err = "backend.batch.wait_ms must be in 0..1000";
-                    return;
-                }
-                batch_wait_ms_ = static_cast<int>(v);
-            }
-        }
-
-        // rtsp settings for the frame source (fall env -> backend json).
-        auto rj = j.find("rtsp");
-        if (rj != j.end() && rj->is_object()) {
-            if (rj->contains("latency_ms")) {
-                const int64_t v = rj->at("latency_ms").get<int64_t>();
-                if (v < 0) {
-                    err = "backend.rtsp.latency_ms must be >= 0";
-                    return;
-                }
-                rtsp_.latency_ms = static_cast<int>(v);
-            }
-            if (rj->contains("drop_on_latency"))
-                rtsp_.drop_on_latency = rj->at("drop_on_latency").get<bool>();
-            if (rj->contains("codec")) rtsp_.codec = rj->at("codec").get<std::string>();
-        }
-        try {
-            rtsp_.validate();
-        } catch (const std::exception& e) {
-            err = std::string("backend.rtsp: ") + e.what();
-            return;
-        }
-
-        int max_contexts = 1;
-        if (j.contains("max_contexts")) {
-            const int64_t v = j["max_contexts"].get<int64_t>();
-            if (v < 1 || v > 64) {
-                err = "backend.max_contexts must be in 1..64";
-                return;
-            }
-            max_contexts = static_cast<int>(v);
-        }
+        HailoParsedCfg pc;
+        if (!parse_hailo_config(j, pc, err, false)) return;
+        model_path_ = pc.model_path;
+        const std::string& want_sha = pc.want_sha;
+        decoder_ = make_decoder(pc.decoder_json, err);
+        if (!decoder_) return;
+        const BatchConfig batch = pc.batch;
+        const int streams = pc.streams;
+        batch_wait_ms_ = pc.batch_wait_ms;
+        rtsp_ = pc.rtsp;
+        const int max_contexts = pc.max_contexts;
 
         // Model digest before the session: a mismatch must refuse without
         // touching the device.
@@ -394,6 +383,25 @@ std::unique_ptr<Backend> make_hailo_backend(const std::string& backend_json,
     auto b = std::make_unique<HailoBackend>(backend_json, err);
     if (!err.empty() || !b->ok()) return nullptr;
     return b;
+}
+
+bool hailo_effective_preprocess(const std::string& backend_json,
+                                EffectivePreprocess& out, std::string& err) {
+    try {
+        HailoParsedCfg pc;
+        const Json j = backend_json.empty() ? Json::object() : json_parse(backend_json);
+        if (!parse_hailo_config(j, pc, err, true)) return false;
+        out = EffectivePreprocess{};
+        out.color_order = "rgb";
+        out.divide_tag = "in_hef_model_unknown";
+        out.align = "center";
+        out.pad_value = 114;
+        out.decoder_type = pc.dec;
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("hailo backend json: ") + e.what();
+        return false;
+    }
 }
 
 }  // namespace vb

@@ -24,6 +24,7 @@
 #include <gst/video/video.h>
 
 #include "mpp_source.h"
+#include "sources/gst_offline_util.h"
 #include "vb/json.h"
 
 namespace vb {
@@ -561,6 +562,69 @@ std::unique_ptr<FrameSource> make_mpp_source(const StreamSpec& s, std::string& e
         return nullptr;
     }
     return src;
+}
+
+namespace {
+bool extract_mpp_nv12_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) {
+    GstCaps* caps = gst_sample_get_caps(s); GstBuffer* buf = gst_sample_get_buffer(s); GstVideoInfo info{};
+    if (!caps || !buf || !gst_video_info_from_caps(&info, caps)) { err = "rknn offline: invalid video sample"; return false; }
+    int64_t pts_ns = -1; if (!gst_offline_check_pts(buf, prev_pts, pts_ns, err)) return false;
+    if (!gst_caps_features_contains(gst_caps_get_features(caps, 0), GST_CAPS_FEATURE_MEMORY_DMABUF) ||
+        GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_NV12) { err = "rknn offline: expected DMABuf NV12"; return false; }
+    int w = 0, h = 0, ys = 0, uvs = 0, pl = 0, hs = 0; gsize y_off = 0, uv_off = 0;
+    if (GstVideoMeta* vm = gst_buffer_get_video_meta(buf)) {
+        if (vm->format != GST_VIDEO_FORMAT_NV12) { err = "rknn offline: GstVideoMeta is not NV12"; return false; }
+        w = static_cast<int>(vm->width); h = static_cast<int>(vm->height); ys = static_cast<int>(vm->stride[0]);
+        pl = static_cast<int>(vm->n_planes); uvs = pl == 2 ? static_cast<int>(vm->stride[1]) : 0; y_off = vm->offset[0]; uv_off = pl == 2 ? vm->offset[1] : 0;
+    } else {
+        w = static_cast<int>(GST_VIDEO_INFO_WIDTH(&info)); h = static_cast<int>(GST_VIDEO_INFO_HEIGHT(&info));
+        ys = GST_VIDEO_INFO_PLANE_STRIDE(&info, 0); pl = GST_VIDEO_INFO_N_PLANES(&info);
+        uvs = GST_VIDEO_INFO_PLANE_STRIDE(&info, 1); y_off = GST_VIDEO_INFO_PLANE_OFFSET(&info, 0); uv_off = GST_VIDEO_INFO_PLANE_OFFSET(&info, 1);
+    }
+    if (w <= 0 || h <= 0 || w > kMppMaxDim || h > kMppMaxDim || (w % 2) || (h % 2) || ys < w) { err = "rknn offline: invalid NV12 geometry"; return false; }
+    if (gst_buffer_n_memory(buf) != 1) { err = "rknn offline: dma_nv12 requires 1 GstMemory"; return false; }
+    GstMemory* mem = gst_buffer_peek_memory(buf, 0);
+    if (!mem || !gst_is_dmabuf_memory(mem)) { err = "rknn offline: GstMemory is not DMA-BUF"; return false; }
+    gsize moff = 0; const gsize msz = gst_memory_get_sizes(mem, &moff, nullptr); size_t lb = 0;
+    if (!nv12_dmabuf_layout(w, h, ys, uvs, pl, y_off, uv_off, moff, msz, hs, lb)) { err = "rknn offline: unsupported NV12 DMA-BUF layout"; return false; }
+    const int fd = gst_dmabuf_memory_get_fd(mem); if (fd < 0) { err = "rknn offline: negative DMA-BUF fd"; return false; }
+    out = OfflineFrame{}; out.buf.seq = pidx; out.buf.w = out.buf.full_w = out.orig_w = w; out.buf.h = out.buf.full_h = out.orig_h = h;
+    out.buf.stride = ys; out.buf.hstride = hs; out.buf.fmt = PixFmt::NV12; out.buf.mem = Mem::DmaBuf; out.buf.dmabuf_fd = fd;
+    gst_sample_ref(s); out.buf.hold = std::shared_ptr<GstSample>(s, [](GstSample* p) { gst_sample_unref(p); });
+    out.media_pts_ns = pts_ns; out.presentation_index = pidx; return true;
+}
+class MppOfflineSource final : public GstOfflineBase {
+public:
+    bool build(int in_fd, std::string& err) {
+        GstElement* e[5] = {};
+        if (!(e[0] = gst_offline_make_file_src(in_fd, err))) return false;
+        const char* nm[4] = {"decodebin", "mppvideodec", "capsfilter", "appsink"};
+        for (int i = 0; i < 4; ++i) if (!(e[i + 1] = gst_element_factory_make(nm[i], nullptr))) {
+            err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
+        }
+        if (!g_object_class_find_property(G_OBJECT_GET_CLASS(e[2]), "dma-feature")) {
+            err = "mppvideodec has no dma-feature property"; for (GstElement* x : e) gst_object_unref(x); return false;
+        }
+        g_object_set(e[2], "format", kMppFormatNv12, "dma-feature", TRUE, "fast-mode", FALSE, nullptr);
+        GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "NV12", "width", GST_TYPE_INT_RANGE, 1, kMppMaxDim, "height", GST_TYPE_INT_RANGE, 1, kMppMaxDim, nullptr);
+        gst_caps_set_features(caps, 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_DMABUF, nullptr));
+        g_object_set(e[3], "caps", caps, nullptr); gst_caps_unref(caps);
+        g_object_set(e[4], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);
+        if (!(pipeline_ = gst_pipeline_new("vb-offline-mpp"))) { err = "gst_pipeline_new failed"; for (GstElement* x : e) gst_object_unref(x); return false; }
+        gst_bin_add_many(GST_BIN(pipeline_), e[0], e[1], e[2], e[3], e[4], nullptr);
+        if (!gst_element_link(e[0], e[1]) || !gst_element_link_many(e[2], e[3], e[4], nullptr)) { err = "failed to link MPP offline pipeline"; close(); return false; }
+        sink_ = GST_ELEMENT(gst_object_ref(e[4]));
+        pad_state_ = std::make_shared<PadState>(); pad_state_->pipeline = pipeline_; pad_state_->video_target = e[2];
+        if (!gst_offline_connect_demux(pad_state_, e[1], true)) { err = "signal connect failed"; close(); return false; }
+        in_fd_ = in_fd; return true;  // single-owner takeover only after full pipeline build succeeds
+    }
+    const char* decode_path() const override { return "mpp"; }
+protected:
+    bool extract_sample(GstSample* s, uint64_t p, int64_t prev, OfflineFrame& o, std::string& e) override { return extract_mpp_nv12_sample(s, p, prev, o, e); }
+};
+}  // namespace
+std::unique_ptr<OfflineSource> make_mpp_offline_source(const OfflineSourceSpec& s, std::string& err) {
+    static GstInit init; auto src = std::make_unique<MppOfflineSource>(); if (!src->build(s.in_fd, err)) { src->close(); return nullptr; } return src;
 }
 
 }  // namespace vb
