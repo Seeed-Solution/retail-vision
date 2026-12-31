@@ -103,6 +103,8 @@ struct RknnHybrid::Impl {
     rknn_tensor_mem* snapshot_mem = nullptr;
     size_t snapshot_bytes = 0;
     int snapshot_pitch = 0;
+    bool has_last_drect = false;
+    im_rect last_drect{0, 0, 0, 0};
     std::mutex run_mutex;
 
     ~Impl() {
@@ -405,6 +407,21 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
     im_rect drect{dst_x, dst_y, scaled_w, scaled_h};
     im_rect prect{0, 0, 0, 0};
 
+    const bool drect_changed =
+        s.has_last_drect &&
+        (s.last_drect.x != drect.x || s.last_drect.y != drect.y ||
+         s.last_drect.width != drect.width || s.last_drect.height != drect.height);
+    if (drect_changed) {
+        std::memset(s.input_mem->virt_addr, kLetterboxFill, s.input_mem->size);
+        const int sync_rc =
+            rknn_mem_sync(s.ctx, s.input_mem, RKNN_MEMORY_SYNC_TO_DEVICE);
+        if (sync_rc != RKNN_SUCC) {
+            err = "rknn_mem_sync(input refill)=" + std::to_string(sync_rc);
+            return -2;
+        }
+        s.last_drect = drect;
+    }
+
     const auto before_rga = Clock::now();
     IM_STATUS rga_status;
     {
@@ -416,9 +433,15 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
     }
     const auto after_rga = Clock::now();
     if (rga_status != IM_STATUS_SUCCESS) {
+        s.has_last_drect = true;
+        s.last_drect = {0, 0, -1, -1};
         err = std::string("rga improcess=") + std::to_string(rga_status) + " " +
               imStrError(rga_status);
         return -3;
+    }
+    if (!s.has_last_drect) {
+        s.last_drect = drect;
+        s.has_last_drect = true;
     }
 
     const int run_status = rknn_run(s.ctx, nullptr);

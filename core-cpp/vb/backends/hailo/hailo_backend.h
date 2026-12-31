@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "sources/offline_source.h"
 #include "vb/backend.h"
 
 namespace vb {
@@ -25,5 +26,8 @@ namespace vb {
 // contexts.
 std::unique_ptr<Backend> make_hailo_backend(const std::string& backend_json,
                                             std::string& err);
+
+bool hailo_effective_preprocess(const std::string& backend_json,
+                                EffectivePreprocess& out, std::string& err);
 
 }  // namespace vb

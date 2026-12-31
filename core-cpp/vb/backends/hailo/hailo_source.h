@@ -13,6 +13,7 @@
 #include <string>
 
 #include "runtime_config.h"
+#include "sources/offline_source.h"
 #include "vb/backend.h"
 
 namespace vb {
@@ -49,5 +50,10 @@ std::string pipeline_prefix(const std::string& url, const RtspSettings& rtsp);
 std::unique_ptr<FrameSource> make_hailo_source(const StreamSpec& s,
                                                const hailo_source::RtspSettings& rtsp,
                                                std::string& err);
+
+#if defined(VB_WITH_GST)
+std::unique_ptr<OfflineSource> make_hailo_offline_source(const OfflineSourceSpec& s,
+                                                         std::string& err);
+#endif
 
 }  // namespace vb

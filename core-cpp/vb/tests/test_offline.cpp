@@ -27,6 +27,7 @@
 #include "vb/json.h"
 #include "vb/letterbox.h"
 #if defined(VB_WITH_GST)
+#include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include "sources/gst_offline_util.h"
 #endif
@@ -83,7 +84,9 @@ bool is_native_jsonl_valid(const std::vector<Json>& recs, const std::string& pts
     else { if (!e.at("model_sha256").is_string()) return false; const auto sh = e.at("model_sha256").get<std::string>(); if (sh.size() != 64) return false; for (unsigned char c : sh) if (!std::isxdigit(c)) return false; }
     const Json& pr = e.at("preprocess");
     for (const char* k : {"color_order", "divide", "align", "pad_value", "model_input_hw", "score_threshold", "nms_threshold", "decoder_type"}) if (!pr.contains(k)) return false;
-    return hw_ok(pr.at("model_input_hw")) && pr.at("divide").is_number() && pr.at("divide").get<double>() > 0.0 && pr.at("pts_source").get<std::string>() == pts_src;
+    const auto& dv = pr.at("divide");
+    const bool dv_ok = (dv.is_number() && dv.get<double>() > 0.0) || (dv.is_string() && (dv.get<std::string>() == "in_rknn_model_unknown" || dv.get<std::string>() == "in_hef_model_unknown"));
+    return hw_ok(pr.at("model_input_hw")) && dv_ok && pr.at("pts_source").get<std::string>() == pts_src;
 }
 void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts_src, bool sha_null) { CHECK(is_native_jsonl_valid(recs, pts_src, sha_null)); }
 
@@ -382,6 +385,95 @@ void test_pad_state_concurrency() {
       vb::close_pad_state(st, p, s, fd); nmp.join(); }
     std::printf("offline[7]: PadState TSan concurrency barriers OK\n");
 }
+void run_hw_demux_probe(const std::string& path, bool& linked, std::string& fatal) {
+    gst_init(nullptr, nullptr); int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); CHECK(fd >= 0);
+    GstElement *pipe = gst_pipeline_new("t-hw-demux"), *src = gst_element_factory_make("fdsrc", nullptr), *dec = gst_element_factory_make("decodebin", nullptr), *sink = gst_element_factory_make("fakesink", nullptr);
+    CHECK(pipe && src && dec && sink); g_object_set(src, "fd", fd, nullptr); g_object_set(sink, "sync", FALSE, "async", FALSE, nullptr);
+    gst_bin_add_many(GST_BIN(pipe), src, dec, sink, nullptr); CHECK(gst_element_link(src, dec));
+    auto st = std::make_shared<vb::PadState>(); st->pipeline = pipe; st->video_target = sink;
+    CHECK(vb::gst_offline_connect_demux(st, dec, true));
+    CHECK(gst_element_set_state(pipe, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE);
+    GstBus* bus = gst_element_get_bus(pipe); auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < dl) {
+        { std::lock_guard<std::mutex> lk(st->pad_mu); if (!st->fatal_err.empty()) break; }
+        if (GstMessage* m = gst_bus_timed_pop(bus, 50 * GST_MSECOND)) {
+            auto tp = GST_MESSAGE_TYPE(m); gst_message_unref(m);
+            if (tp == GST_MESSAGE_EOS || tp == GST_MESSAGE_ERROR) break;
+        }
+    }
+    gst_object_unref(bus);
+    { std::lock_guard<std::mutex> lk(st->pad_mu); linked = st->video_linked; fatal = st->fatal_err; }
+    GstElement* dummy = nullptr; vb::close_pad_state(st, pipe, dummy, fd);
+}
+void test_hw_demux_no_aac_fork() {
+    const std::string m_h264 = g_tmp + "/hw_h264.mp4";
+    CHECK(std::system(("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=15 -f lavfi -i sine=frequency=440:duration=0.4 -c:v libx264 -bf 2 -pix_fmt yuv420p -c:a aac " + m_h264 + " -loglevel error").c_str()) == 0);
+    pid_t p = ::fork(); CHECK(p >= 0);
+    if (p == 0) {
+        ::setenv("GST_PLUGIN_FEATURE_RANK", "avdec_aac:NONE,avdec_aac_fixed:NONE,avdec_aac_latm:NONE,faad:NONE,fdkaacdec:NONE", 1);
+        bool ln = false; std::string fe; run_hw_demux_probe(m_h264, ln, fe); CHECK(ln && fe.empty()); _exit(0);
+    }
+    int ws = 0; while (::waitpid(p, &ws, 0) < 0 && errno == EINTR) {} CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+}
+void test_hw_demux_and_backends() {
+    auto gen = [](const std::string& cmd) { CHECK(std::system(cmd.c_str()) == 0); };
+    const std::string m_h265 = g_tmp + "/hw_h265.mp4", m_vp9 = g_tmp + "/hw_vp9.webm", m_aud = g_tmp + "/hw_aud.mp4", m_169 = g_tmp + "/hw_169.mp4", m_odd = g_tmp + "/hw_odd.mp4", m_par = g_tmp + "/hw_par.mp4";
+    gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=15 -c:v libx265 -pix_fmt yuv420p " + m_h265 + " -loglevel error");
+    gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.3:size=128x96:rate=10 -c:v libvpx-vp9 -pix_fmt yuv420p " + m_vp9 + " -loglevel error");
+    gen("ffmpeg -y -f lavfi -i sine=frequency=440:duration=0.3 -c:a aac " + m_aud + " -loglevel error");
+    bool ln = false; std::string fe;
+    run_hw_demux_probe(m_h265, ln, fe); CHECK(ln && fe.empty());
+    run_hw_demux_probe(m_aud, ln, fe); CHECK(!ln && !fe.empty());
+    run_hw_demux_probe(m_vp9, ln, fe); CHECK(!ln && fe.find("unsupported video codec") != std::string::npos);
+    // Odd-border videoscale add-borders=TRUE pixel geometry check (100x61 -> 64x64, pad_y=12, sh=39)
+    { gst_init(nullptr, nullptr);
+      auto g = vb::LetterboxGeom::fit(100, 61, 64, 64, vb::Align::Center);
+      CHECK_NEAR(g.pad_x, 0.0f, 1e-5f); CHECK_NEAR(g.pad_y, 12.0f, 1e-5f);
+      GError* ge = nullptr;
+      GstElement* p = gst_parse_launch("videotestsrc num-buffers=2 pattern=white ! video/x-raw,format=RGB,width=100,height=61,pixel-aspect-ratio=1/1 ! videoscale add-borders=true ! video/x-raw,format=RGB,width=64,height=64,pixel-aspect-ratio=1/1 ! appsink name=s sync=false", &ge);
+      CHECK(p != nullptr && ge == nullptr); GstElement* s = gst_bin_get_by_name(GST_BIN(p), "s"); CHECK(s != nullptr);
+      CHECK(gst_element_set_state(p, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE);
+      GstSample* sm = gst_app_sink_try_pull_sample(GST_APP_SINK(s), 2 * GST_SECOND); CHECK(sm != nullptr);
+      vb::OfflineFrame fr; std::string err; CHECK(vb::gst_offline_extract_rgb(sm, 0, -1, fr, err)); gst_sample_unref(sm);
+      const uint8_t* px = fr.buf.host;
+      CHECK(px[11 * 64 * 3] == 0 && px[12 * 64 * 3] > 200 && px[50 * 64 * 3] > 200 && px[51 * 64 * 3] == 0);
+      gst_element_set_state(p, GST_STATE_NULL); gst_object_unref(s); gst_object_unref(p); }
+    // Subprocess Hailo offline E2E when vb-runtime was built with hailo backend (e.g. VB_HAILO_STUB=ON)
+    const std::string hprobe = g_tmp + "/hprobe.json", hhef = g_tmp + "/stub.hef"; write_text(hhef, "HEF-STUB");
+    write_text(hprobe, R"({"backend":{"name":"hailo","model_path":")" + hhef + R"("},"streams":[{"stream_id":"h0","url":"synthetic://?frames=2&w=640&h=640"}]})");
+    if (run_subproc({g_bin, "--offline-export", g_tmp + "/hprobe.jsonl", "--config", hprobe}) == 0) {
+        gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.6:size=160x90:rate=15 -c:v libx264 -bf 2 -pix_fmt yuv420p " + m_169 + " -loglevel error");
+        gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.6:size=162x100:rate=15 -c:v libx264 -bf 2 -pix_fmt yuv420p " + m_odd + " -loglevel error");
+        gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=10 -vf setsar=4/3 -c:v libx264 -bf 0 -pix_fmt yuv420p " + m_par + " -loglevel error");
+        const std::string h169 = g_tmp + "/h169.json", ho169 = g_tmp + "/h169.jsonl", hodd = g_tmp + "/hodd.json", hoodd = g_tmp + "/hodd.jsonl", hbad = g_tmp + "/hbad.json", hpar = g_tmp + "/hpar.json";
+        write_text(h169, R"({"backend":{"name":"hailo","model_path":")" + hhef + R"("},"streams":[{"stream_id":"h0","url":"file://)" + m_169 + R"("}]})");
+        CHECK(run_subproc({g_bin, "--offline-export", ho169, "--config", h169}) == 0);
+        auto hr = read_jsonl(ho169); validate_native_jsonl(hr, "media_pts", false); CHECK(hr.size() == 10);
+        CHECK(hr[0].at("src_w").get<int>() == 160 && hr[0].at("src_h").get<int>() == 90);
+        CHECK_NEAR(hr[0].at("letterbox").at("pad_y").get<double>(), 140.0, 1e-6);
+        CHECK_STREQ(hr.back().at("preprocess").at("divide").get<std::string>(), "in_hef_model_unknown");
+        CHECK_STREQ(hr.back().at("decode_path").get<std::string>(), "sw");
+        write_text(hodd, R"({"backend":{"name":"hailo","model_path":")" + hhef + R"("},"streams":[{"stream_id":"h0","url":"file://)" + m_odd + R"("}]})");
+        CHECK(run_subproc({g_bin, "--offline-export", hoodd, "--config", hodd}) == 0);
+        auto orr = read_jsonl(hoodd); validate_native_jsonl(orr, "media_pts", false); CHECK(orr.size() == 10);
+        CHECK(orr[0].at("src_w").get<int>() == 162 && orr[0].at("src_h").get<int>() == 100 && std::fabs(orr[0].at("letterbox").at("pad_y").get<double>() - 122.0) < 1e-6);
+        write_text(hbad, R"({"backend":{"name":"hailo","model_path":")" + hhef + R"(","batch":{"streams":"bad"}},"streams":[{"stream_id":"h0","url":"file://)" + m_169 + R"("}]})");
+        CHECK(run_subproc({g_bin, "--offline-export", g_tmp + "/hbad.jsonl", "--config", hbad}) == 2 && !exists(g_tmp + "/hbad.jsonl"));
+        write_text(hpar, R"({"backend":{"name":"hailo","model_path":")" + hhef + R"("},"streams":[{"stream_id":"h0","url":"file://)" + m_par + R"("}]})");
+        CHECK(run_subproc({g_bin, "--offline-export", g_tmp + "/hpar.jsonl", "--config", hpar}) == 1);
+    }
+    std::printf("offline[8]: HW demux/parse (H264/H265/VP9/audio), odd-border geometry & Hailo offline E2E OK\n");
+}
+#else
+void test_no_gst_guards() {
+    std::string err;
+    CHECK(vb::create_offline_source({"file:///tmp/x.mp4", "cpu", 0, 64, 64}, err) == nullptr && err.find("VB_WITH_GST") != std::string::npos);
+    const std::string f = g_tmp + "/dummy.mp4", c = g_tmp + "/nogst.json"; write_text(f, "x");
+    write_text(c, R"({"backend":{"name":"hailo","model_path":")" + f + R"("},"streams":[{"stream_id":"h0","url":"file://)" + f + R"("}]})");
+    int rc = run_subproc({g_bin, "--offline-export", g_tmp + "/nogst.jsonl", "--config", c});
+    CHECK(rc == 1 || rc == 2);  // 1 when hailo compiled w/o GST, 2 when hailo absent
+    std::printf("offline[8]: VB_WITH_GST=OFF guard checks OK\n");
+}
 #endif
 }  // namespace
 int main(int argc, char** argv) {
@@ -391,8 +483,10 @@ int main(int argc, char** argv) {
     test_inv_geom_and_format(); test_oexcl_and_cli_safety(); test_pipe_pollerr_and_cancel_tail();
     test_latch_and_commit_barriers(); test_signals_and_zero_frame_vs_first_infer();
 #if defined(VB_WITH_GST)
-    if (!unit_only) test_gst_real_media();
+    if (!unit_only) { test_hw_demux_no_aac_fork(); test_gst_real_media(); test_hw_demux_and_backends(); }
     test_pad_state_concurrency();
+#else
+    test_no_gst_guards();
 #endif
     (void)std::system(("rm -rf " + g_tmp).c_str()); std::printf("test_offline: ALL PASSED\n"); return 0;
 }

@@ -12,12 +12,15 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 #include "runtime_config.h"
+#include "sources/gst_offline_util.h"
 #include "sources/gst_source.h"
 
 namespace vb {
@@ -304,6 +307,88 @@ std::unique_ptr<FrameSource> make_hailo_source(const StreamSpec& s,
     // without entering PLAYING; Runtime owns open() under deadline/cancel (M2).
     if (!src->preflight(err)) return nullptr;
     return src;
+}
+
+namespace {
+constexpr size_t kHailoMetaQueueMax = 16;
+struct HailoPreScaleMeta { int64_t pts_ns = -1; int32_t pre_w = 0, pre_h = 0; };
+struct HailoMetaQueue { std::mutex mu; std::deque<HailoPreScaleMeta> entries; };
+void set_pad_fatal(const std::shared_ptr<PadState>& st, const std::string& msg) {
+    std::lock_guard<std::mutex> lk(st->pad_mu); if (st->fatal_err.empty()) st->fatal_err = msg; st->cv.notify_all();
+}
+GstPadProbeReturn hailo_prescale_probe(GstPad* pad, GstPadProbeInfo* info, gpointer ud) {
+    auto st = *static_cast<std::shared_ptr<PadState>*>(ud); PadCallbackGuard guard(st); if (!guard) return GST_PAD_PROBE_OK;
+    auto* hq = static_cast<HailoMetaQueue*>(st->extra.get()); if (!hq) return GST_PAD_PROBE_OK;
+    if (info->type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+        if (GstEvent* ev = GST_PAD_PROBE_INFO_EVENT(info); ev && GST_EVENT_TYPE(ev) == GST_EVENT_FLUSH_START) {
+            std::lock_guard<std::mutex> lk(hq->mu); hq->entries.clear();
+        }
+        return GST_PAD_PROBE_OK;
+    }
+    if (!(info->type & GST_PAD_PROBE_TYPE_BUFFER)) return GST_PAD_PROBE_OK;
+    GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info); GstCaps* caps = gst_pad_get_current_caps(pad); GstVideoInfo vi{};
+    const bool caps_ok = caps && gst_video_info_from_caps(&vi, caps); if (caps) gst_caps_unref(caps);
+    if (!buf || !caps_ok) { set_pad_fatal(st, "hailo offline: invalid pre-scale buffer or caps"); return GST_PAD_PROBE_DROP; }
+    if (vi.par_n != 1 || vi.par_d != 1) { set_pad_fatal(st, "hailo offline: non-square pixel-aspect-ratio"); return GST_PAD_PROBE_DROP; }
+    const int32_t pw = static_cast<int32_t>(GST_VIDEO_INFO_WIDTH(&vi)), ph = static_cast<int32_t>(GST_VIDEO_INFO_HEIGHT(&vi));
+    if (pw <= 0 || ph <= 0 || pw > kGstMaxDim || ph > kGstMaxDim) { set_pad_fatal(st, "hailo offline: pre-scale dimensions out of bounds"); return GST_PAD_PROBE_DROP; }
+    int64_t pts_ns = -1; std::string perr;
+    if (!gst_offline_check_pts(buf, -1, pts_ns, perr)) { set_pad_fatal(st, "hailo offline: " + perr); return GST_PAD_PROBE_DROP; }
+    std::lock_guard<std::mutex> lk(hq->mu);
+    if (hq->entries.size() >= kHailoMetaQueueMax) { set_pad_fatal(st, "hailo offline: pre-scale metadata queue overflow"); return GST_PAD_PROBE_DROP; }
+    hq->entries.push_back({pts_ns, pw, ph}); return GST_PAD_PROBE_OK;
+}
+class HailoOfflineSource final : public GstOfflineBase {
+public:
+    bool build(const OfflineSourceSpec& spec, std::string& err) {
+        if (spec.in_fd < 0) { err = "hailo offline source requires pre-opened regular fd"; return false; }
+        if (spec.model_w <= 0 || spec.model_h <= 0 || spec.model_w > kGstMaxDim || spec.model_h > kGstMaxDim) { err = "hailo offline source requires positive model_w/model_h"; return false; }
+        model_w_ = spec.model_w; model_h_ = spec.model_h;
+        const char* nm[7] = {"fdsrc", "decodebin", "videoconvert", "capsfilter", "videoscale", "capsfilter", "appsink"}; GstElement* e[7] = {};
+        for (int i = 0; i < 7; ++i) if (!(e[i] = gst_element_factory_make(nm[i], nullptr))) {
+            err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
+        }
+        g_object_set(e[0], "fd", spec.in_fd, nullptr);
+        GstCaps* pc = gst_caps_new_simple("video/x-raw", "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1, "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
+        GstCaps* oc = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "width", G_TYPE_INT, model_w_, "height", G_TYPE_INT, model_h_, "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1, nullptr);
+        g_object_set(e[3], "caps", pc, nullptr); g_object_set(e[4], "add-borders", TRUE, nullptr); g_object_set(e[5], "caps", oc, nullptr);
+        gst_caps_unref(pc); gst_caps_unref(oc);
+        g_object_set(e[6], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);
+        if (!(pipeline_ = gst_pipeline_new("vb-offline-hailo"))) { err = "gst_pipeline_new failed"; for (GstElement* x : e) gst_object_unref(x); return false; }
+        gst_bin_add_many(GST_BIN(pipeline_), e[0], e[1], e[2], e[3], e[4], e[5], e[6], nullptr);
+        if (!gst_element_link(e[0], e[1]) || !gst_element_link_many(e[2], e[3], e[4], e[5], e[6], nullptr)) { err = "failed to link hailo offline pipeline"; close(); return false; }
+        sink_ = GST_ELEMENT(gst_object_ref(e[6])); meta_q_ = std::make_shared<HailoMetaQueue>();
+        pad_state_ = std::make_shared<PadState>(); pad_state_->pipeline = pipeline_; pad_state_->video_target = e[2]; pad_state_->extra = meta_q_;
+        GstPad* sc = gst_element_get_static_pad(e[4], "sink");
+        const bool pok = sc && add_pad_probe_tracked(pad_state_, sc, static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM), &hailo_prescale_probe);
+        if (sc) gst_object_unref(sc);
+        if (!pok || !gst_offline_connect_demux(pad_state_, e[1], false)) { err = "signal/probe connect failed"; close(); return false; }
+        in_fd_ = spec.in_fd; return true;  // single-owner takeover only after full pipeline build succeeds
+    }
+    const char* decode_path() const override { return "sw"; }
+protected:
+    void on_open_reset() override { std::lock_guard<std::mutex> lk(meta_q_->mu); meta_q_->entries.clear(); }
+    void on_closed() override { if (meta_q_) { std::lock_guard<std::mutex> lk(meta_q_->mu); meta_q_->entries.clear(); meta_q_.reset(); } }
+    bool check_eos(std::string& err) override {
+        std::lock_guard<std::mutex> lk(meta_q_->mu);
+        if (meta_q_->entries.empty()) return true;
+        err = "hailo offline: pre-scale metadata queue non-empty at EOS"; return false;
+    }
+    bool extract_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) override {
+        if (!gst_offline_extract_rgb(s, pidx, prev_pts, out, err)) return false;
+        if (out.buf.w != model_w_ || out.buf.h != model_h_) { err = "hailo offline: scaled frame size mismatch"; return false; }
+        HailoPreScaleMeta m{};
+        { std::lock_guard<std::mutex> lk(meta_q_->mu); if (meta_q_->entries.empty()) { err = "hailo offline: pre-scale metadata queue empty"; return false; } m = meta_q_->entries.front(); meta_q_->entries.pop_front(); }
+        if (m.pts_ns != out.media_pts_ns) { err = "hailo offline: pre-scale PTS mismatch"; return false; }
+        out.orig_w = m.pre_w; out.orig_h = m.pre_h; out.buf.letterboxed = true;
+        out.buf.geom = LetterboxGeom::fit(m.pre_w, m.pre_h, model_w_, model_h_, Align::Center); return true;
+    }
+private:
+    int model_w_ = 0, model_h_ = 0; std::shared_ptr<HailoMetaQueue> meta_q_;
+};
+}  // namespace
+std::unique_ptr<OfflineSource> make_hailo_offline_source(const OfflineSourceSpec& s, std::string& err) {
+    static GstInit init; auto src = std::make_unique<HailoOfflineSource>(); if (!src->build(s, err)) { src->close(); return nullptr; } return src;
 }
 
 }  // namespace vb

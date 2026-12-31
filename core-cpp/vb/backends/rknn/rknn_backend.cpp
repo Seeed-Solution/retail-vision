@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -201,6 +202,64 @@ private:
     std::vector<float> tmp_;  // transposed-decode scratch (one context per thread)
 };
 
+struct RknnParsedCfg {
+    std::string model_path, want_sha, dec = "yolox", decoder_json;
+    InputSpec in{}; std::vector<uint32_t> core_masks; int max_contexts = 0;
+};
+bool parse_rknn_config(const Json& j, RknnParsedCfg& out, std::string& err, bool check_dec = true) {
+    if (!j.is_object()) { err = "rknn backend config must be object"; return false; }
+    if (auto mp = j.find("model_path"); mp == j.end() || !mp->is_string() || mp->get<std::string>().empty()) { err = "rknn backend requires backend.model_path"; return false; }
+    else out.model_path = mp->get<std::string>();
+    if (auto sh = j.find("model_sha256"); sh != j.end() && !sh->is_null()) {
+        if (!sh->is_string()) { err = "backend.model_sha256 must be string"; return false; }
+        out.want_sha = sh->get<std::string>();
+        if (!out.want_sha.empty() && !is_sha256_hex(out.want_sha)) { err = "backend.model_sha256 must be 64 hex characters"; return false; }
+    }
+    if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
+        if (dj->is_object()) {
+            if (!dj->empty()) {
+                if (auto t = dj->find("type"); t != dj->end()) { if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; } out.dec = t->get<std::string>(); }
+                out.decoder_json = dj->dump(); if (check_dec && !make_decoder(out.decoder_json, err)) return false;
+            }
+        } else if (dj->is_string()) { out.dec = dj->get<std::string>(); if (out.dec != "yolox") { err = "rknn backend: unsupported decoder '" + out.dec + "'"; return false; } }
+        else { err = "backend.decoder must be object or string"; return false; }
+    }
+    out.in = InputSpec::default_for_decoder(out.dec);
+    if (auto aj = j.find("align"); aj != j.end() && !aj->is_null()) {
+        if (!aj->is_string()) { err = "backend.align must be center or top_left"; return false; }
+        try { out.in.align = align_from_string(aj->get<std::string>()); } catch (const std::invalid_argument&) { err = "backend.align must be center or top_left"; return false; }
+    }
+    if (auto ij = j.find("input"); ij != j.end() && !ij->is_null()) {
+        if (!ij->is_object()) { err = "backend.input must be object"; return false; }
+        if (auto cj = ij->find("color_order"); cj != ij->end() && !cj->is_null()) {
+            if (!cj->is_string()) { err = "backend.input.color_order must be bgr or rgb"; return false; }
+            const std::string co = cj->get<std::string>();
+            if (co == "bgr") out.in.color_order = ColorOrder::BGR; else if (co == "rgb") out.in.color_order = ColorOrder::RGB;
+            else { err = "backend.input.color_order must be bgr or rgb"; return false; }
+        }
+        if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
+            if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
+            const double dv = dvj->get<double>(); const float fv = static_cast<float>(dv);
+            if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f)) { err = "backend.input.divide must be finite positive float32"; return false; }
+            out.in.divide = fv;
+        }
+    }
+    if (auto cm = j.find("core_masks"); cm != j.end() && !cm->is_null()) {
+        if (!cm->is_array() || cm->empty()) { err = "backend.core_masks must be a non-empty array"; return false; }
+        for (const auto& m : *cm) {
+            if (!m.is_number_unsigned() && !m.is_number_integer()) { err = "backend.core_masks entries must be integers"; return false; }
+            const int64_t v = m.get<int64_t>(); if (v <= 0 || v > 0xffff) { err = "backend.core_masks entries must be rknn_core_mask bits"; return false; }
+            out.core_masks.push_back(static_cast<uint32_t>(v));
+        }
+    }
+    if (auto mc = j.find("max_contexts"); mc != j.end() && !mc->is_null()) {
+        if (!mc->is_number_integer()) { err = "backend.max_contexts must be integer"; return false; }
+        const int64_t v = mc->get<int64_t>(); if (v <= 0 || v > 64) { err = "backend.max_contexts must be in 1..64"; return false; }
+        out.max_contexts = static_cast<int>(v);
+    }
+    return true;
+}
+
 class RknnBackend : public Backend {
 public:
     explicit RknnBackend(const std::string& json, std::string& err) {
@@ -211,84 +270,17 @@ public:
             err = std::string("rknn backend json: ") + e.what();
             return;
         }
-        if (!j.contains("model_path")) {
-            err = "rknn backend requires backend.model_path";
-            return;
-        }
-        model_path_ = j.at("model_path").get<std::string>();
-        const std::string want_sha = j.value("model_sha256", std::string());
-        if (!want_sha.empty() && !is_sha256_hex(want_sha)) {
-            err = "backend.model_sha256 must be 64 hex characters";
-            return;
-        }
-
-        auto dj = j.find("decoder");
-        if (dj != j.end() && dj->is_object() && !dj->empty()) {
-            // §6.11 M1.15: backend.decoder object selects the shared decoder.
-            decoder_ = make_decoder(dj->dump(), err);
+        RknnParsedCfg pc;
+        if (!parse_rknn_config(j, pc, err, false)) return;
+        model_path_ = pc.model_path;
+        const std::string& want_sha = pc.want_sha;
+        if (!pc.decoder_json.empty()) {
+            decoder_ = make_decoder(pc.decoder_json, err);
             if (!decoder_) return;
-        } else if (dj != j.end() && dj->is_string()) {
-            const std::string decoder = dj->get<std::string>();
-            if (decoder != "yolox") {
-                err = "rknn backend: unsupported decoder '" + decoder + "'";
-                return;
-            }
         }
-
-        // backend.input (§6.11): what the model's input tensor expects. Absent,
-        // it follows the decoder family's own convention — the frame format the
-        // pipeline negotiated says nothing about the model.
-        {
-            const std::string dec_type =
-                (dj != j.end() && dj->is_object())
-                    ? dj->value("type", std::string("yolox"))
-                    : "yolox";
-            input_ = InputSpec::default_for_decoder(dec_type);
-            if (j.contains("align")) {
-                if (!j.at("align").is_string()) {
-                    err = "backend.align must be center or top_left";
-                    return;
-                }
-                try {
-                    input_.align = align_from_string(j.at("align").get<std::string>());
-                } catch (const std::invalid_argument&) {
-                    err = "backend.align must be center or top_left";
-                    return;
-                }
-            }
-            auto ij = j.find("input");
-            if (ij != j.end() && ij->is_object()) {
-                if (ij->contains("color_order")) {
-                    const std::string co = ij->at("color_order").get<std::string>();
-                    if (co == "bgr") input_.color_order = ColorOrder::BGR;
-                    else if (co == "rgb") input_.color_order = ColorOrder::RGB;
-                    else { err = "backend.input.color_order must be bgr or rgb"; return; }
-                }
-                if (ij->contains("divide")) {
-                    const double dv = ij->at("divide").get<double>();
-                    if (!(dv > 0.0)) { err = "backend.input.divide must be > 0"; return; }
-                    input_.divide = static_cast<float>(dv);
-                }
-            }
-        }
-
-        if (j.contains("core_masks")) {
-            if (!j["core_masks"].is_array() || j["core_masks"].empty()) {
-                err = "backend.core_masks must be a non-empty array";
-                return;
-            }
-            for (const auto& m : j["core_masks"]) {
-                if (!m.is_number_unsigned() && !m.is_number_integer()) {
-                    err = "backend.core_masks entries must be integers";
-                    return;
-                }
-                const int64_t v = m.get<int64_t>();
-                if (v <= 0 || v > 0xffff) {
-                    err = "backend.core_masks entries must be rknn_core_mask bits";
-                    return;
-                }
-                core_masks_.push_back(static_cast<uint32_t>(v));
-            }
+        input_ = pc.in;
+        if (!pc.core_masks.empty()) {
+            core_masks_ = std::move(pc.core_masks);
         } else {
             compatible_ = soc_compatible();
             core_masks_ = default_core_masks(compatible_);
@@ -314,8 +306,6 @@ public:
         model_w_ = probe->model_width();
         model_h_ = probe->model_height();
         rknn_sdk_ = probe->sdk_version();
-        // One startup line per process: which runtime the board actually
-        // loaded, the model geometry, and the core mask each context will take.
         std::string masks;
         for (size_t i = 0; i < core_masks_.size(); ++i)
             masks += (i ? "," : "") + std::to_string(core_masks_[i]);
@@ -326,16 +316,7 @@ public:
                      probe->outputs().size(), masks.c_str(),
                      compatible_.empty() ? "?" : compatible_.c_str());
 
-        int max_contexts = static_cast<int>(core_masks_.size());
-        if (j.contains("max_contexts")) {
-            const int64_t v = j["max_contexts"].get<int64_t>();
-            if (v <= 0 || v > 64) {
-                err = "backend.max_contexts must be in 1..64";
-                return;
-            }
-            max_contexts = static_cast<int>(v);
-        }
-        max_contexts_ = max_contexts;
+        max_contexts_ = pc.max_contexts > 0 ? pc.max_contexts : static_cast<int>(core_masks_.size());
         ok_ = true;
     }
 
@@ -411,6 +392,25 @@ std::unique_ptr<Backend> make_rknn_backend(const std::string& backend_json,
     auto b = std::make_unique<RknnBackend>(backend_json, err);
     if (!err.empty() || !b->ok()) return nullptr;
     return b;
+}
+
+bool rknn_effective_preprocess(const std::string& backend_json,
+                               EffectivePreprocess& out, std::string& err) {
+    try {
+        RknnParsedCfg pc;
+        const Json j = backend_json.empty() ? Json::object() : json_parse(backend_json);
+        if (!parse_rknn_config(j, pc, err, true)) return false;
+        out = EffectivePreprocess{};
+        out.color_order = (pc.in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
+        out.divide_tag = "in_rknn_model_unknown";
+        out.align = (pc.in.align == Align::TopLeft) ? "top_left" : "center";
+        out.pad_value = 114;
+        out.decoder_type = pc.dec;
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("rknn backend json: ") + e.what();
+        return false;
+    }
 }
 
 }  // namespace vb

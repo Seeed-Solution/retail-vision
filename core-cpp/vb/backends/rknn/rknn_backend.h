@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "sources/offline_source.h"
 #include "vb/backend.h"
 
 namespace vb {
@@ -16,5 +17,8 @@ namespace vb {
 //   max_contexts   (optional) Caps.max_contexts, default = core_masks length
 std::unique_ptr<Backend> make_rknn_backend(const std::string& backend_json,
                                            std::string& err);
+
+bool rknn_effective_preprocess(const std::string& backend_json,
+                               EffectivePreprocess& out, std::string& err);
 
 }  // namespace vb
