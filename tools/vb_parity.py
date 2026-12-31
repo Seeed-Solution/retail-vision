@@ -727,9 +727,9 @@ def _validate_output_plan(
         res = _safe_resolve(out_p, label)
         if res in file_res:
             raise ParityValidationError(f"{label} collides with protected input/output path: {out_p}")
+        if out_p.name in ("", ".", "..") or res.is_dir():
+            raise ParityValidationError(f"{label} points to a directory: {out_p}")
         if out_p.exists():
-            if out_p.is_dir():
-                raise ParityValidationError(f"{label} points to an existing directory: {out_p}")
             st = out_p.stat()
             if (st.st_dev, st.st_ino) in file_ino:
                 raise ParityValidationError(f"{label} collides with protected inode: {out_p}")
@@ -744,6 +744,7 @@ def _validate_output_plan(
         for anc in raw_p.parents:
             if anc.is_symlink() and not anc.exists():
                 raise ParityValidationError(f"{label} parent is a dangling symlink: {anc}")
+            req_dirs.add(_safe_resolve(anc, label))
     if file_res & req_dirs:
         raise ParityValidationError(f"path role conflict (required as both file and directory): {sorted(file_res & req_dirs)[0]}")
     for d in req_dirs:
@@ -753,13 +754,14 @@ def _validate_output_plan(
 
 
 def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    exec_path = _safe_resolve(out_path.parent, "output") / out_path.name
+    exec_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: pathlib.Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=exec_path.parent, prefix=f".{exec_path.name}.", suffix=".tmp", delete=False) as tf:
             tmp_path = pathlib.Path(tf.name)
             tf.write(payload); tf.flush(); os.fsync(tf.fileno())
-        os.replace(tmp_path, out_path)
+        os.replace(tmp_path, exec_path)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -799,10 +801,12 @@ def _render_diff_images(
         return {"status": "skipped", "reason": "PIL (Pillow) not installed", "rendered": []}
     if pair_by != "pts" or pts_origin != "absolute" or ref.pts_source != "media_pts" or got.pts_source != "media_pts":
         return {"status": "skipped", "reason": "original media_pts not verifiable in current mode", "rendered": []}
-    render_dir.mkdir(parents=True, exist_ok=True)
+    exec_dir = _safe_resolve(render_dir, "--render-diff-dir")
+    exec_dir.mkdir(parents=True, exist_ok=True)
     rendered: list[str] = []
-    for item, rf, gf, out_png in planned:
+    for item, rf, gf, raw_png in planned:
         assert rf.media_pts_ns is not None
+        out_png = exec_dir / raw_png.name
         if out_png.is_symlink() or out_png.exists():
             out_png.unlink()
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]

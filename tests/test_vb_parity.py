@@ -80,25 +80,15 @@ def test_end_to_end_import_to_strict_parity_and_completeness_lock(tmp_path: path
     # Bug 1: source_declared_complete MUST NOT pass strict verification; decoded_complete DOES pass
     sdc = _make_offline(tmp_path / "sdc.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}], completeness="source_declared_complete")
     dec = _make_offline(tmp_path / "dec.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}], completeness="decoded_complete")
-    assert _run(PAR_SCRIPT, "--ref", str(sdc), "--got", str(sdc)).returncode == 1
-    assert _run(PAR_SCRIPT, "--ref", str(dec), "--got", str(dec)).returncode == 0
+    assert _run(PAR_SCRIPT, "--ref", str(sdc), "--got", str(sdc)).returncode == 1 and _run(PAR_SCRIPT, "--ref", str(dec), "--got", str(dec)).returncode == 0
 
 
 def test_head_trim_diagnostic_switches_and_quality_gate_priority(tmp_path: pathlib.Path):
-    ref_p = _make_offline(tmp_path / "ref.jsonl", [
-        {"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]},
-        {"presentation_index": 1, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.5, 0.5])]},
-    ])
-    got_p = _make_offline(tmp_path / "got.jsonl", [
-        {"presentation_index": 0, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.5, 0.5])]},
-        {"presentation_index": 1, "media_pts_ns": 80_000_000, "detections": [_det([0.2, 0.1, 0.6, 0.5])]},
-    ])
-    # Default absolute catches head trim
+    ref_p = _make_offline(tmp_path / "ref.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}, {"presentation_index": 1, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}])
+    got_p = _make_offline(tmp_path / "got.jsonl", [{"presentation_index": 0, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.5, 0.5])]}, {"presentation_index": 1, "media_pts_ns": 80_000_000, "detections": [_det([0.2, 0.1, 0.6, 0.5])]}])
     r_abs = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--json-out", str(tmp_path / "abs.json"))
     assert r_abs.returncode == 1 and json.loads((tmp_path / "abs.json").read_text(encoding="utf-8"))["alignment"]["frame_pair_rate"] == pytest.approx(0.5)
-    # Diagnostic first + --diagnostic-exit-zero passes ONLY when no quality gate fails
-    r_ok = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--json-out", str(tmp_path / "dok.json"))
-    assert r_ok.returncode == 0
+    assert _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--json-out", str(tmp_path / "dok.json")).returncode == 0
     dok = json.loads((tmp_path / "dok.json").read_text(encoding="utf-8"))
     assert dok["strict_verified"] is False and dok["alignment_pass"] is False
     assert _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--gate-iou-p10", "0.95").returncode == 1
@@ -389,7 +379,7 @@ def test_r3_r4_render_diff_batch_preflight_and_pairwise_collisions(tmp_path: pat
     assert par.main(base_args) == 0 and not png0.is_symlink() and len(calls) == 2
 
 
-def test_r5_unified_file_vs_directory_role_conflicts(tmp_path: pathlib.Path, monkeypatch):
+def test_r5_r6_unified_file_vs_directory_and_dotdot_role_conflicts(tmp_path: pathlib.Path, monkeypatch):
     ref_p = _make_offline(tmp_path / "r.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 1_000_000_000}])
     vid = tmp_path / "v.mp4"; vid.write_bytes(b"vid"); calls: list[list[str]] = []
     monkeypatch.setattr(par.shutil, "which", lambda _: "/usr/bin/ffmpeg")
@@ -398,17 +388,16 @@ def test_r5_unified_file_vs_directory_role_conflicts(tmp_path: pathlib.Path, mon
         monkeypatch.setattr(par.importlib, "import_module", mode_pil)
         d1 = tmp_path / f"c1_{id(mode_pil)}"; out1 = d1 / "out"; out1.mkdir(parents=True)
         j1 = d1 / "j"; j1.write_text("previous report", encoding="utf-8")
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(out1), "--json-out", str(j1), "--md-out", str(out1 / "diff_ref0_got0.png" / "report.md")]) == 2
-        assert j1.read_text(encoding="utf-8") == "previous report" and list(out1.iterdir()) == [] and not calls
+        for bad_md in (out1 / "diff_ref0_got0.png" / "report.md", out1 / "diff_ref0_got0.png" / ".." / "m"):
+            assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(out1), "--json-out", str(j1), "--md-out", str(bad_md)]) == 2
+            assert j1.read_text(encoding="utf-8") == "previous report" and list(out1.iterdir()) == [] and not calls
         d2 = tmp_path / f"c2_{id(mode_pil)}"; d2.mkdir()
         assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d2 / "out"), "--json-out", str(d2 / "out"), "--md-out", str(d2 / "m")]) == 2
         assert list(d2.iterdir()) == [] and not calls
-        # Report-vs-report ancestor conflicts (no --render-diff-dir)
         d3 = tmp_path / f"c3_{id(mode_pil)}"; d3.mkdir()
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--json-out", str(d3 / "a"), "--md-out", str(d3 / "a" / "b.md")]) == 2 and list(d3.iterdir()) == []
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--md-out", str(d3 / "a"), "--json-out", str(d3 / "a" / "b.json")]) == 2 and list(d3.iterdir()) == []
-        # Normal multi-file output in the same directory passes
-        d4 = tmp_path / f"c4_{id(mode_pil)}"; d4.mkdir()
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d4), "--json-out", str(d4 / "j"), "--md-out", str(d4 / "m")]) == 0
+        for j_arg, m_arg in ((d3 / "a", d3 / "a" / "b.md"), (d3 / "a" / "b.json", d3 / "a"), (d3 / "a", d3 / "a" / ".." / "m"), (d3 / "a" / ".." / "j", d3 / "a")):
+            assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--json-out", str(j_arg), "--md-out", str(m_arg)]) == 2 and list(d3.iterdir()) == []
+        d4 = tmp_path / f"c4_{id(mode_pil)}"; (d4 / "sub").mkdir(parents=True)
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d4), "--json-out", str(d4 / "j"), "--md-out", str(d4 / "sub" / ".." / "m")]) == 0
         assert (d4 / "j").is_file() and (d4 / "m").is_file()
         calls.clear()
