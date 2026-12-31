@@ -256,3 +256,137 @@ def test_model_canvas_px_nonsquare_hw_keypoints_and_cli_meta_conflicts(tmp_path:
     # --help explicitly documents [H, W]
     h = _run_imp("--help")
     assert h.returncode == 0 and "[H, W]" in h.stdout
+
+
+@pytest.mark.parametrize("fmt,base_rec", [
+    ("external", {"schema": "vb.external-det/1", "presentation_index": 0, "detections": []}),
+    ("ultralytics", {"frame_index": 0, "objects": []}),
+    ("deepstream", {"frame_num": 0, "buf_pts": 0, "objects": []}),
+    ("tensorrt", {"frame_idx": 0, "pts_ns": 0, "boxes_xyxy": [], "scores": [], "class_ids": []}),
+])
+@pytest.mark.parametrize("bad_field", [{"stream_id": "other"}, {"stream_epoch": 1}])
+def test_m1_all_four_formats_reject_conflicting_stream_id_and_epoch(tmp_path: pathlib.Path, fmt: str, base_rec: dict[str, Any], bad_field: dict[str, Any]):
+    manifest = _write_jsonl(tmp_path / "m.jsonl", [{"stream_id": "stream0", "stream_epoch": 0, "presentation_index": 0, "media_pts_ns": 0, "src_w": 100, "src_h": 100}])
+    rec = dict(base_rec); rec.update(bad_field)
+    in_p = _write_jsonl(tmp_path / f"{fmt}.jsonl", [rec])
+    out_p = tmp_path / "out.jsonl"
+    res = _run_imp("--format", fmt, "--in", str(in_p), "--out", str(out_p), "--frame-manifest", str(manifest))
+    assert res.returncode == 2 and not out_p.exists()
+
+
+def test_m2_m3_meta_class_map_bbox_format_wrapped_external_and_source_meta(tmp_path: pathlib.Path):
+    # M2: meta.class_map, bbox_format=xywh, producer/source/preprocess preserved, CLI vs meta class_map conflict
+    det_jsonl = _write_jsonl(tmp_path / "e.jsonl", [
+        {"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 1.0, "bbox": [10, 10, 30, 30]}]},
+    ])
+    meta_p = tmp_path / "meta.json"
+    meta_p.write_text(json.dumps({
+        "schema": "vb.external-meta/1", "class_map": {"0": 7}, "bbox_format": "xywh",
+        "producer": "cust-pipe", "source": "cam0.mp4", "preprocess": {"mean": 0.5},
+    }), encoding="utf-8")
+    out_p = tmp_path / "out.jsonl"
+    r = _run_imp("--format", "external", "--in", str(det_jsonl), "--meta", str(meta_p), "--out", str(out_p), "--src-w", "100", "--src-h", "100")
+    assert r.returncode == 0, r.stderr
+    recs = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines()]
+    assert recs[0]["detections"][0]["class_id"] == 7
+    assert recs[0]["detections"][0]["box"] == [0.1, 0.1, 0.4, 0.4]
+    assert recs[-1]["source_meta"] == {"producer": "cust-pipe", "source": "cam0.mp4", "preprocess": {"mean": 0.5}}
+    # CLI vs meta class_map conflict -> exit 2
+    assert _run_imp("--format", "external", "--in", str(det_jsonl), "--meta", str(meta_p), "--class-map", '{"0":8}', "--out", str(tmp_path / "c.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    # Invalid bbox_format -> exit 2
+    bad_bf = tmp_path / "bf.json"
+    bad_bf.write_text(json.dumps({"bbox_format": "cxcywh"}), encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(det_jsonl), "--meta", str(bad_bf), "--out", str(tmp_path / "c2.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+
+    # M3: wrapped JSON {"schema":"vb.external-det/1","meta":{...},"frames":[...]} == flat JSONL output
+    wrapped = tmp_path / "wrapped.json"
+    wrapped.write_text(json.dumps({
+        "schema": "vb.external-det/1",
+        "meta": {"src_w": 100, "src_h": 100, "coord_space": "source_px"},
+        "frames": [{"presentation_index": 0, "detections": [{"class_id": 0, "score": 0.9, "bbox": [10, 10, 30, 30]}]}],
+    }), encoding="utf-8")
+    flat = _write_jsonl(tmp_path / "flat.jsonl", [
+        {"schema": "vb.external-meta/1", "src_w": 100, "src_h": 100, "coord_space": "source_px"},
+        {"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 0.9, "bbox": [10, 10, 30, 30]}]},
+    ])
+    ow, of = tmp_path / "ow.jsonl", tmp_path / "of.jsonl"
+    assert _run_imp("--format", "external", "--in", str(wrapped), "--out", str(ow)).returncode == 0
+    assert _run_imp("--format", "external", "--in", str(flat), "--out", str(of)).returncode == 0
+    assert ow.read_text(encoding="utf-8") == of.read_text(encoding="utf-8")
+
+
+def test_m4_m5_m6_n1_n2_n3_bounds_atomic_write_and_strict_parsing(tmp_path: pathlib.Path):
+    u_in = _write_jsonl(tmp_path / "u.jsonl", [{"frame_index": 0, "objects": []}])
+    # M4: FPS bounds fast reject (1e309, 1e-400, 1e100000000, 1e-100000000) & valid 29.97
+    for bad_fps in ("1e309", "1e-400", "1e100000000", "1e-100000000"):
+        assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "f.jsonl"),
+                        "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", bad_fps).returncode == 2
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "fok.jsonl"),
+                    "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", "29.97").returncode == 0
+
+    # M5: meta.scale=0 + --scale 1e-10 rejected; tiny mismatched scales 1e-10 vs 2e-10 rejected
+    m_zero = tmp_path / "mz.json"
+    m_zero.write_text(json.dumps({"coord_space": "model_canvas_px", "scale": 0, "pad_x": 0, "pad_y": 0}), encoding="utf-8")
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--meta", str(m_zero), "--scale", "1e-10",
+                    "--out", str(tmp_path / "s1.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    m_tiny = tmp_path / "mt.json"
+    m_tiny.write_text(json.dumps({"coord_space": "model_canvas_px", "scale": 1e-10, "pad_x": 0, "pad_y": 0}), encoding="utf-8")
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--meta", str(m_tiny), "--scale", "2e-10",
+                    "--out", str(tmp_path / "s2.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+
+    # M6: self-overwrite rejected + RLIMIT_FSIZE preserves existing output & leaves zero .tmp files
+    orig_u = u_in.read_text(encoding="utf-8")
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(u_in), "--src-w", "100", "--src-h", "100").returncode == 2
+    assert u_in.read_text(encoding="utf-8") == orig_u
+
+    fsize_dir = tmp_path / "fsize"
+    fsize_dir.mkdir()
+    prev_out = fsize_dir / "out.jsonl"
+    prev_out.write_text("previous\n", encoding="utf-8")
+    probe = (
+        "import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64)); "
+        f"sys.path.insert(0, {str(ROOT / 'tools')!r}); import vb_import_external as m; "
+        f"raise SystemExit(m.main(['--format','ultralytics','--in',{str(u_in)!r},'--out',{str(prev_out)!r},'--src-w','100','--src-h','100']))"
+    )
+    rf = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True)
+    assert rf.returncode == 2
+    assert prev_out.read_text(encoding="utf-8") == "previous\n"
+    assert list(fsize_dir.iterdir()) == [prev_out]
+
+    # N1: extreme numbers / invalid UTF-8 / huge model_hw -> exit 2 with no Traceback
+    big_pts = tmp_path / "big_pts.jsonl"
+    big_pts.write_text('{"schema":"vb.external-det/1","presentation_index":0,"pts_s":1e99999999999999999999,"detections":[]}\n', encoding="utf-8")
+    raw_ff = tmp_path / "raw_ff.bin"
+    raw_ff.write_bytes(b"\xff")
+    big_hw = tmp_path / "big_hw.json"
+    big_hw.write_text('{"coord_space":"model_canvas_px","align":"center","model_hw":[' + str(10**350) + ',640]}', encoding="utf-8")
+    for args in (
+        ("--format", "external", "--in", str(big_pts), "--src-w", "100", "--src-h", "100"),
+        ("--format", "ultralytics", "--in", str(raw_ff), "--src-w", "100", "--src-h", "100"),
+        ("--format", "ultralytics", "--in", str(u_in), "--meta", str(big_hw), "--src-w", "100", "--src-h", "100"),
+    ):
+        rn = _run_imp(*args, "--out", str(tmp_path / "n1.jsonl"))
+        assert rn.returncode == 2 and "Traceback" not in rn.stderr
+
+    # N2: 80-class inline --class-map works identically to file mode
+    big_cmap_str = json.dumps({str(i): i for i in range(80)})
+    big_cmap_file = tmp_path / "cmap80.json"
+    big_cmap_file.write_text(big_cmap_str, encoding="utf-8")
+    o_in, o_fi = tmp_path / "o80_in.jsonl", tmp_path / "o80_fi.jsonl"
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--class-map", big_cmap_str, "--out", str(o_in), "--src-w", "100", "--src-h", "100").returncode == 0
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--class-map", str(big_cmap_file), "--out", str(o_fi), "--src-w", "100", "--src-h", "100").returncode == 0
+    assert o_in.read_text(encoding="utf-8") == o_fi.read_text(encoding="utf-8")
+
+    # N3: score=-1e-400 rejected, stream_epoch=true vs 1 rejected, duplicate JSON key rejected
+    neg_sc = tmp_path / "neg_sc.jsonl"
+    neg_sc.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":-1e-400,"bbox":[10,10,30,30]}]}\n', encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(neg_sc), "--out", str(tmp_path / "n3a.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    bool_ep = tmp_path / "bool_ep.jsonl"
+    bool_ep.write_text('{"schema":"vb.external-meta/1","stream_epoch":true}\n{"schema":"vb.external-det/1","presentation_index":0,"detections":[]}\n', encoding="utf-8")
+    m_ep1 = tmp_path / "ep1.json"
+    m_ep1.write_text('{"stream_epoch":1}', encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(bool_ep), "--meta", str(m_ep1), "--out", str(tmp_path / "n3b.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    dup_k = tmp_path / "dupk.jsonl"
+    dup_k.write_text('{"frame_index":3,"frame_index":0,"objects":[]}\n', encoding="utf-8")
+    assert _run_imp("--format", "ultralytics", "--in", str(dup_k), "--out", str(tmp_path / "n3c.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
