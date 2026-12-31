@@ -26,6 +26,7 @@ public:
 
     void start();
     void stop();
+    void notify() { cv_.notify_all(); }
 
 private:
     void worker(InferenceContext* ctx);

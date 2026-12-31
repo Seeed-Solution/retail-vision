@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -17,6 +18,7 @@
 
 #include "pool.h"
 #include "snapshot.h"
+#include "sources/file_url.h"
 #include "vb/letterbox.h"
 #if defined(VB_HAVE_JPEG)
 #include <turbojpeg.h>
@@ -578,7 +580,7 @@ void Runtime::stop() {
                 active_add_sources.push_back(kv.second->active_source);
         }
     }
-    for (const auto& src : active_add_sources) src->close();
+    for (const auto& src : active_add_sources) src->shutdown();
     for (const auto& r : cancelled_adds) reply(r->req, false, Json(), "add cancelled by stop");
     add_cv_.notify_all();
     if (add_thread_.joinable()) add_thread_.join();
@@ -592,31 +594,48 @@ void Runtime::stop() {
     if (image_thread_.joinable()) image_thread_.join();
     image_stage2_.reset();
     if (pool_) pool_->stop();
-    // Stop source threads: mark removing, wake active sources, join, then drop.
-    std::vector<std::pair<uint32_t, std::thread>> threads;
-    std::vector<std::shared_ptr<FrameSource>> active_stream_sources;
+    // Atomically take ownership of remaining streams and source threads under
+    // one streams_mu_ lock (W1-1c §4.1), then shut down & join outside lock.
+    std::map<uint32_t, std::shared_ptr<StreamState>> owned_streams;
+    std::vector<std::pair<uint32_t, std::thread>> owned_threads;
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
-        threads = std::move(source_threads_);
+        owned_streams = std::move(streams_);
+        streams_.clear();
+        owned_threads = std::move(source_threads_);
         source_threads_.clear();
-        for (auto& kv : streams_) {
-            // atomic: no frame lock, so a long frame cannot delay shutdown
-            kv.second->removing = true;
-            kv.second->stop_source = true;
-            kv.second->holder_cv.notify_all();
-            {
-                std::lock_guard<std::mutex> rlk(kv.second->remove_mu);
-            }
-            kv.second->remove_cv.notify_all();
-            if (kv.second->source) active_stream_sources.push_back(kv.second->source);
+    }
+    for (auto& kv : owned_streams) {
+        auto& st = kv.second;
+        st->quiescing = true;
+        st->holder_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> rlk(st->reopen_mu);
+            st->remove_committed = true;
+        }
+        st->reopen_cv.notify_all();
+        if (st->source) st->source->shutdown();
+    }
+    for (auto& t : owned_threads) {
+        if (t.second.joinable()) {
+            t.second.join();
+            if (on_source_joined_hook) on_source_joined_hook(t.first);
         }
     }
-    for (const auto& src : active_stream_sources) src->close();
-    for (auto& t : threads)
-        if (t.second.joinable()) t.second.join();
+    for (auto& kv : owned_streams) kv.second->source.reset();
     if (stats_thread_.joinable()) stats_thread_.join();
-    std::lock_guard<std::mutex> lk(streams_mu_);
-    streams_.clear();
+    // Wait until every registered op_remove finishes emitting/replying and
+    // releases its index reservation before stop() returns (W1-1c §4.1 M3).
+    std::unique_lock<std::mutex> lk(streams_mu_);
+    if ((active_removes_ > 0 || !removing_indices_.empty()) && on_stop_waiting_removes_hook) {
+        auto hook = on_stop_waiting_removes_hook;
+        lk.unlock();
+        hook();
+        lk.lock();
+    }
+    streams_cv_.wait(lk, [this] {
+        return active_removes_ == 0 && removing_indices_.empty();
+    });
 }
 
 void Runtime::push_reply_record(const Json& j) {
@@ -662,6 +681,7 @@ void Runtime::emit_hello() {
     caps["max_batch"] = caps_.max_batch;
     caps["keypoints"] = caps_.keypoints;
     caps["exclusive_device"] = caps_.exclusive_device;
+    caps["file_source"] = caps_.file_source;
     j["caps"] = caps;
     j["model_hw"] = Json::array({hw.first, hw.second});
     j["model_sha256"] = backend_->model_sha256();
@@ -901,7 +921,8 @@ void Runtime::op_add(const Json& line) {
         std::lock_guard<std::mutex> lk(add_mu_);
         std::lock_guard<std::mutex> slk(streams_mu_);
         if (stopping_) { reply(req, false, Json(), "runtime stopping"); return; }
-        if (streams_.count(spec.index) || opening_.count(spec.index)) {
+        if (streams_.count(spec.index) || opening_.count(spec.index) ||
+            removing_indices_.count(spec.index)) {
             reply(req, false, Json(), "stream index already in use: " + std::to_string(spec.index));
             return;
         }
@@ -1112,7 +1133,7 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
                                                         std::string& err) {
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
-        if (streams_.count(spec.index)) {
+        if (streams_.count(spec.index) || removing_indices_.count(spec.index)) {
             err = "stream index already in use: " + std::to_string(spec.index);
             return nullptr;
         }
@@ -1142,9 +1163,11 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
         }
     } clear_active{add_mu_, request};
 
+    const bool controlled_file = is_file_uri_prefix(spec.url);
     auto s = std::make_shared<StreamState>();
     s->index = spec.index;
     s->spec = spec;
+    s->is_controlled_file = controlled_file;
     s->track_enabled = cfg_.tracker_enabled;
     s->tracker = Tracker(cfg_.tracker);
     s->ring_cap = cfg_.snapshot_ring;
@@ -1221,23 +1244,28 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
             return nullptr;
         }
         std::string open_err;
-        if (src->open(open_err)) {
+        bool non_retryable = false;
+        if (src->open_until(deadline, open_err, &non_retryable)) {
             if (request->cancelled || stopping_) {
                 err = request->cancelled ? "add cancelled" : "runtime stopping";
-                src->close();
+                src->shutdown();
                 return nullptr;
             }
             if (now_s() >= deadline) {
                 err = "open timeout";
-                src->close();
+                src->shutdown();
                 return nullptr;
             }
             // R4-m1: clear any transient open error from an earlier retry so it
-            // cannot mask a subsequent ROI handshake timeout.
+            // cannot mask a subsequent first-frame/ROI handshake timeout.
             err.clear();
             break;
         }
         err = open_err;
+        if (non_retryable) {
+            if (err.empty()) err = "non-retryable source open failure";
+            return nullptr;
+        }
         if (request->cancelled || stopping_) {
             err = request->cancelled ? "add cancelled" : "runtime stopping";
             return nullptr;
@@ -1267,41 +1295,66 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
 
     // Source open/read/crop are deliberately outside streams_mu_: an add
     // handshake must not pause stats, existing stream controls, or remove.
+    // Controlled file:// sources always pre-read the first frame at add time
+    // (W1-1c §4.2) so unreadable/empty files fail add cleanly without
+    // emitting stream_state=error.
     std::optional<FrameBuf> first;
-    if (spec.has_roi_crop) {
+    if (spec.has_roi_crop || controlled_file) {
         first.emplace();
-        double first_deadline = now_s() + cfg_.open_timeout_s;
+        // M1: controlled file:// streams (with or without ROI) reuse the original
+        // add deadline and cap each read timeout to remaining time; non-file ROI
+        // keeps its own open_timeout_s handshake window.
+        const double first_deadline =
+            controlled_file ? deadline : (now_s() + cfg_.open_timeout_s);
         bool got = false;
-        while (!request->cancelled && !stopping_ && now_s() < first_deadline) {
-            int rr = src->read(*first, 100);
+        while (!request->cancelled && !stopping_) {
+            const double rem_s = first_deadline - now_s();
+            if (rem_s <= 0.0) break;
+            const int slice_ms =
+                controlled_file
+                    ? std::max(1, std::min(100, static_cast<int>(rem_s * 1000.0)))
+                    : 100;
+            int rr = src->read(*first, slice_ms);
             if (request->cancelled || stopping_) {
                 err = request->cancelled ? "add cancelled" : "runtime stopping";
                 break;
             }
-            if (rr == 1) {
-                if (now_s() > first_deadline) {
-                    err = "roi handshake timeout";
+            if (rr == FrameSource::kReadFrame) {
+                if (now_s() >= first_deadline) {
+                    err = spec.has_roi_crop ? "roi handshake timeout" : "first frame timeout";
                     break;
                 }
                 got = true;
                 break;
             }
-            if (rr < 0) { err = "source read failed during roi handshake"; break; }
+            if (rr < 0) {
+                err = (rr == FrameSource::kReadEof)
+                          ? "source reached eof before first frame"
+                          : (spec.has_roi_crop ? "source read failed during roi handshake"
+                                               : "source read failed before first frame");
+                break;
+            }
         }
         if (!got) {
-            if (err.empty()) err = request->cancelled ? "add cancelled" : "roi handshake timeout";
-            src->close();
+            if (err.empty()) {
+                err = request->cancelled
+                          ? "add cancelled"
+                          : (spec.has_roi_crop ? "roi handshake timeout" : "first frame timeout");
+            }
+            src->shutdown();
             return nullptr;
         }
-        try {
-            CropRectPx crop = crop_rect_px(spec.roi_crop,
-                                           first->full_w > 0 ? first->full_w : first->w,
-                                           first->full_h > 0 ? first->full_h : first->h);
-            if (!host_crop_frame(*first, crop, err)) { src->close(); return nullptr; }
-        } catch (const std::exception& e) {
-            err = std::string("roi crop: ") + e.what();
-            src->close();
-            return nullptr;
+        if (spec.has_roi_crop) {
+            try {
+                CropRectPx crop = crop_rect_px(spec.roi_crop,
+                                               first->full_w > 0 ? first->full_w : first->w,
+                                               first->full_h > 0 ? first->full_h : first->h);
+                if (!host_crop_frame(*first, crop, err)) { src->shutdown(); return nullptr; }
+            } catch (const std::exception& e) {
+                err = std::string("roi crop: ") + e.what();
+                src->shutdown();
+                return nullptr;
+            }
         }
     }
     // Reservation identity is checked under add_mu_. A cancelled request may
@@ -1312,8 +1365,10 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
         std::lock_guard<std::mutex> slk(streams_mu_);
         auto ri = opening_.find(spec.index);
         if (stopping_ || request->cancelled || ri == opening_.end() || ri->second != request ||
-            streams_.count(spec.index)) {
+            streams_.count(spec.index) || removing_indices_.count(spec.index)) {
             err = request->cancelled ? "add cancelled" : "runtime stopping or reservation lost";
+        } else if (controlled_file && now_s() >= deadline) {
+            err = spec.has_roi_crop ? "roi handshake timeout" : "first frame timeout";
         } else {
             s->source = src;
             streams_[spec.index] = s;
@@ -1324,20 +1379,94 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
             registered = true;
         }
     }
-    if (!registered) { src->close(); return nullptr; }
+    if (!registered) { src->shutdown(); return nullptr; }
     return s;
 }
 
 void Runtime::source_thread(std::shared_ptr<StreamState> s,
                             std::shared_ptr<FrameSource> src,
                             std::optional<FrameBuf> first) {
+    enum class StreamRunState : uint8_t { Starting, Running, Reconnecting, Error };
+    StreamRunState run_state = StreamRunState::Starting;
+    bool loop_delivered_frame = false;
+    uint64_t loop_count = 0;
+    int consecutive_failures = 0;
+    double last_progress_s = now_s();
+    const double stall_timeout_s = std::max(cfg_.open_timeout_s, 5.0);
+
+    auto is_stopped = [&]() -> bool {
+        if (stopping_.load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> lk(s->reopen_mu);
+        return s->remove_committed;
+    };
+    auto reset_loop_state = [&]() {
+        loop_delivered_frame = false;
+        last_progress_s = now_s();
+    };
+
+    auto handle_failure_and_reopen = [&](std::string reason) -> bool {
+        for (;;) {
+            if (is_stopped()) return false;
+            ++consecutive_failures;
+            if (consecutive_failures < 3) {
+                run_state = StreamRunState::Reconnecting;
+                emit_stream_state(s, "reconnecting", reason);
+            } else if (consecutive_failures == 3 && run_state != StreamRunState::Error) {
+                run_state = StreamRunState::Error;
+                emit_stream_state(s, "error", reason);
+            } else {
+                s->metrics.record_state("error", reason);
+            }
+            src->close();
+
+            const double base_delay = cfg_.reconnect_delay_s > 0.0 ? cfg_.reconnect_delay_s : 0.0;
+            const double backoff_s =
+                base_delay > 0.0
+                    ? std::min(8.0, base_delay * std::pow(2.0, std::min(consecutive_failures - 1, 10)))
+                    : 0.0;
+            if (backoff_s > 0.0) {
+                if (on_reopen_before_backoff_hook) on_reopen_before_backoff_hook(s->index);
+                std::unique_lock<std::mutex> rlk(s->reopen_mu);
+                s->reopen_cv.wait_for(
+                    rlk, std::chrono::duration<double>(backoff_s),
+                    [&] { return stopping_.load(std::memory_order_acquire) || s->remove_committed; });
+                if (stopping_.load(std::memory_order_acquire) || s->remove_committed) return false;
+            } else {
+                if (is_stopped()) return false;
+            }
+
+            // Release reopen_mu BEFORE any blocking open_until() (W1-1c §4.1).
+            if (on_reopen_before_open_hook) on_reopen_before_open_hook(s->index);
+            reset_loop_state();
+            std::string open_err;
+            bool non_retryable = false;
+            if (src->open_until(now_s() + cfg_.open_timeout_s, open_err, &non_retryable)) {
+                if (is_stopped()) {
+                    src->shutdown();
+                    return false;
+                }
+                return true;
+            }
+            if (is_stopped()) return false;
+            reason = open_err.empty() ? "reopen failed" : open_err;
+        }
+    };
+
     FrameBuf f;
     for (;;) {
-        if (stopping_ || s->stop_source) break;
-        int r = first.has_value() ? 1 : src->read(f, 100);
-        if (stopping_ || s->stop_source) break;
+        if (is_stopped()) break;
+        int r = first.has_value() ? FrameSource::kReadFrame : src->read(f, 100);
+        if (is_stopped()) break;
         if (first.has_value()) { f = std::move(*first); first.reset(); }
-        if (r == 1) {
+
+        if (r == FrameSource::kReadFrame) {
+            loop_delivered_frame = true;
+            last_progress_s = now_s();
+            consecutive_failures = 0;
+            if (run_state != StreamRunState::Running) {
+                run_state = StreamRunState::Running;
+                emit_stream_state(s, "running", "");
+            }
             f.stream_index = s->index;
             if (s->spec.has_roi_crop && f.full_w > 0 && f.full_h > 0 &&
                 (f.w == f.full_w && f.h == f.full_h)) {
@@ -1357,49 +1486,34 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
                 s->metrics.add_rate_skipped(1);
                 continue;
             }
-            if (!s->got_first_frame.exchange(true)) {
-                s->metrics.record_state("running", "");
-                Json j;
-                j["op"] = "stream_state";
-                j["stream_index"] = s->index;
-                j["state"] = "running";
-                push_reply_record(j);
-            }
             s->latest.put(std::move(f));
-        } else if (r == 0) {
+        } else if (r == FrameSource::kReadTimeout) {
+            if (s->is_controlled_file && (now_s() - last_progress_s >= stall_timeout_s)) {
+                if (!handle_failure_and_reopen("file source stalled")) break;
+            }
             continue;
-        } else {
-            // Lost stream: reconnecting, retry after reconnect_delay_s.
-            if (stopping_ || s->stop_source) break;
-            s->got_first_frame = false;
-            s->metrics.record_state("reconnecting", "read failed");
-            Json j;
-            j["op"] = "stream_state";
-            j["stream_index"] = s->index;
-            j["state"] = "reconnecting";
-            j["error"] = "read failed";
-            push_reply_record(j);
+        } else if (r == FrameSource::kReadEof && s->is_controlled_file && loop_delivered_frame) {
+            // Seamless EOF loop: stay in StreamRunState::Running without emitting
+            // reconnecting/running churn (W1-1c §4.2).
+            ++loop_count;
             src->close();
-            if (cfg_.reconnect_delay_s > 0.0) {
-                std::unique_lock<std::mutex> rlk(s->remove_mu);
-                s->remove_cv.wait_for(
-                    rlk, std::chrono::duration<double>(cfg_.reconnect_delay_s),
-                    [&] { return stopping_.load() || s->stop_source.load(); });
-            }
-            std::string err;
-            while (!stopping_ && !s->stop_source) {
-                if (src->open(err)) {
-                    if (stopping_ || s->stop_source) {
-                        src->close();
-                        return;
-                    }
+            if (on_file_eof_before_reopen_hook) on_file_eof_before_reopen_hook(s->index, loop_count);
+            if (is_stopped()) break;
+            if (on_reopen_before_open_hook) on_reopen_before_open_hook(s->index);
+            reset_loop_state();
+            std::string open_err;
+            bool non_retryable = false;
+            if (!src->open_until(now_s() + cfg_.open_timeout_s, open_err, &non_retryable)) {
+                if (is_stopped()) break;
+                if (!handle_failure_and_reopen(open_err.empty() ? "file reopen failed" : open_err))
                     break;
-                }
-                std::unique_lock<std::mutex> rlk(s->remove_mu);
-                s->remove_cv.wait_for(
-                    rlk, std::chrono::milliseconds(200),
-                    [&] { return stopping_.load() || s->stop_source.load(); });
+            } else if (is_stopped()) {
+                src->shutdown();
+                break;
             }
+        } else {
+            const std::string why = (r == FrameSource::kReadEof) ? "unexpected eof" : "read failed";
+            if (!handle_failure_and_reopen(why)) break;
         }
     }
 }
@@ -1412,14 +1526,31 @@ void Runtime::op_remove(const Json& line) {
         reply(req, false, Json(), err);
         return;
     }
+
+    // Track active_removes_ from lookup entry until op_remove returns; only the
+    // committing owner (owns_index == true) may erase removing_indices_[idx].
+    struct ActiveRemoveGuard {
+        Runtime* rt;
+        bool active = false;
+        bool owns_index = false;
+        uint32_t owned_idx = 0;
+        ~ActiveRemoveGuard() {
+            if (!active) return;
+            std::lock_guard<std::mutex> lk(rt->streams_mu_);
+            if (owns_index) rt->removing_indices_.erase(owned_idx);
+            --rt->active_removes_;
+            rt->streams_cv_.notify_all();
+        }
+    } guard{this};
+
     std::shared_ptr<StreamState> s;
     std::shared_ptr<AddRequest> pending;
     std::shared_ptr<FrameSource> pending_src;
     {
-        // Keep the reservation lookup and stream lookup in one lock order so
-        // remove cannot observe a gap and race an index reuse.
         std::lock_guard<std::mutex> alk(add_mu_);
         std::lock_guard<std::mutex> lk(streams_mu_);
+        ++active_removes_;
+        guard.active = true;
         auto it = streams_.find(idx);
         if (it == streams_.end()) {
             auto ai = opening_.find(idx);
@@ -1433,7 +1564,7 @@ void Runtime::op_remove(const Json& line) {
             s = it->second;
         }
     }
-    if (pending_src) pending_src->close();
+    if (pending_src) pending_src->shutdown();
     if (pending) add_cv_.notify_all();
     if (pending || !s) {
         if (pending) {
@@ -1444,20 +1575,16 @@ void Runtime::op_remove(const Json& line) {
         }
         return;
     }
-    // 1) Stop new work on this stream. `removing` is atomic, so this does not
-    //    wait for the frame lock a context thread holds for a whole frame.
-    s->removing = true;
+
+    // Phase 1 (try_quiesce): pause new inference claims; reject duplicate remove.
+    if (s->quiescing.exchange(true)) {
+        reply(req, false, Json(),
+              "remove already in progress for stream " + std::to_string(idx));
+        return;
+    }
     s->holder_cv.notify_all();
-    // 2) Wait for the in-flight frame, if any, to finish. The pool skips
-    //    removing streams both when claiming and before each batch item, so
-    //    this is the last frame that can touch the stream. Reporting success
-    //    after a timeout would be wrong twice over: the peer would see frames
-    //    and events after the "stopped" record, and a later add() reusing the
-    //    index would have them attributed to the new stream.
-    //
-    //    try_lock rather than wait_for: the holder keeps holder_mu for the
-    //    whole frame, so blocking on the lock would silently wait for the
-    //    frame and then report success — the timeout would never be observed.
+    if (on_remove_phase1_hook) on_remove_phase1_hook(idx);
+
     const double deadline = now_s() + kRemoveBusyTimeoutMs / 1000.0;
     bool released = false;
     for (;;) {
@@ -1472,47 +1599,58 @@ void Runtime::op_remove(const Json& line) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (!released) {
-        // The reply says failed, so the stream must still be there and usable.
-        s->removing = false;
+        s->quiescing = false;
+        if (pool_) pool_->notify();
         reply(req, false, Json(),
               "remove timeout: stream " + std::to_string(idx) + " still busy");
         return;
     }
-    // 3) Commit removal: mark stop_source irreversibly only now that !busy is
-    //    confirmed, keep streams_[idx] occupied while closing the source and
-    //    joining its thread outside streams_mu_, then erase by identity.
+
+    // Phase 2 (commit_remove): detach from streams_, reserve idx in
+    // removing_indices_ until after stopped + reply return (W1-1c §4.1 M3).
     std::shared_ptr<FrameSource> active_src;
     std::thread src_thread;
+    bool taken_over = false;
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
         auto it = streams_.find(idx);
         if (it == streams_.end() || it->second != s) {
-            reply(req, false, Json(), "no stream " + std::to_string(idx));
-            return;
-        }
-        s->stop_source = true;
-        active_src = s->source;
-        for (auto tt = source_threads_.begin(); tt != source_threads_.end(); ++tt) {
-            if (tt->first == idx) {
-                src_thread = std::move(tt->second);
-                source_threads_.erase(tt);
-                break;
+            taken_over = true;
+        } else {
+            streams_.erase(it);
+            removing_indices_.insert(idx);
+            guard.owns_index = true;
+            guard.owned_idx = idx;
+            active_src = s->source;
+            for (auto tt = source_threads_.begin(); tt != source_threads_.end(); ++tt) {
+                if (tt->first == idx) {
+                    src_thread = std::move(tt->second);
+                    source_threads_.erase(tt);
+                    break;
+                }
             }
         }
     }
-    {
-        std::lock_guard<std::mutex> rlk(s->remove_mu);
+    if (taken_over) {
+        // M2: emit takeover failure reply outside streams_mu_.
+        reply(req, false, Json(), "no stream " + std::to_string(idx));
+        return;
     }
-    s->remove_cv.notify_all();
-    if (active_src) active_src->close();
-    if (src_thread.joinable()) src_thread.join();
     {
-        std::lock_guard<std::mutex> lk(streams_mu_);
-        auto it = streams_.find(idx);
-        if (it != streams_.end() && it->second == s) {
-            streams_.erase(it);
-        }
+        std::lock_guard<std::mutex> rlk(s->reopen_mu);
+        s->remove_committed = true;
     }
+    s->reopen_cv.notify_all();
+    if (active_src) active_src->shutdown();
+    if (src_thread.joinable()) {
+        src_thread.join();
+        if (on_source_joined_hook) on_source_joined_hook(idx);
+    }
+    s->source.reset();
+
+    if (on_remove_before_stopped_hook) on_remove_before_stopped_hook(idx);
+
+    // Emit stopped + reply outside streams_mu_ while removing_indices_ holds idx.
     emit_stream_state(s, "stopped", "");
     Json applied;
     applied["stream_index"] = idx;

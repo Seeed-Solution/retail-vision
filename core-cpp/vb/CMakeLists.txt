@@ -319,6 +319,10 @@ if(VB_TESTS)
 
     add_executable(test_runtime tests/test_runtime.cpp)
     target_link_libraries(test_runtime PRIVATE vb_core)
+    if(VB_WITH_JPEG)
+        target_include_directories(test_runtime PRIVATE ${TURBOJPEG_INCLUDE_DIR})
+        target_link_libraries(test_runtime PRIVATE ${TURBOJPEG_LIB})
+    endif()
     add_test(NAME runtime COMMAND test_runtime
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb)
 

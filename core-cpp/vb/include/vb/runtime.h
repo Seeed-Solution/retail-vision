@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -253,18 +254,17 @@ struct StreamState {
     StreamMetrics metrics;
     RateLimiter rate_limiter;
 
-    // Holder exclusion (busy set) + remove handshake.
+    // Holder exclusion (busy set) + two-phase remove handshake (W1-1c M07):
+    // - `quiescing` pauses new inference claims in ContextPool while op_remove
+    //   waits up to kRemoveBusyTimeoutMs for any in-flight frame to finish; it
+    //   is reversible on timeout without stopping source_thread.
+    // - `remove_committed` (guarded by `reopen_mu`) is irreversible and only
+    //   set after op_remove confirms !busy (or inside Runtime::stop()).
     std::mutex holder_mu;
     std::condition_variable holder_cv;
     bool busy = false;  // guarded by holder_mu
-    // Two-phase removal handshake (R2 M1):
-    // - `removing` pauses new inference claims in ContextPool while op_remove
-    //   waits up to kRemoveBusyTimeoutMs for any in-flight frame to finish; it
-    //   is reversible on timeout without stopping source_thread.
-    // - `stop_source` is irreversible and only set after op_remove confirms
-    //   !busy (or inside Runtime::stop()) so source_thread never exits early.
-    std::atomic<bool> removing{false};
-    std::atomic<bool> stop_source{false};
+    std::atomic<bool> quiescing{false};
+    bool is_controlled_file = false;
 
     // Pending control items applied by the holder thread before the next
     // frame (configure_analyzer semantics, §6.3).
@@ -278,17 +278,14 @@ struct StreamState {
     int ring_cap = 2;
     std::deque<SnapshotRingEntry> ring;
 
-    // Set once the first frame after (re)connect was produced.
-    std::atomic<bool> got_first_frame{false};
-
     // Dev-mode VBT1 rate limiter (§6.12 dev.max_fps).
     DevRateLimiter dev_limiter;
 
-    // Active frame source reference so Runtime::stop() / op_remove() can wake
-    // blocking read() and interrupt reconnect backoff without holding streams_mu_.
+    // Active frame source reference + reopen/shutdown synchronization.
     std::shared_ptr<FrameSource> source;
-    std::mutex remove_mu;
-    std::condition_variable remove_cv;
+    std::mutex reopen_mu;
+    std::condition_variable reopen_cv;
+    bool remove_committed = false;  // guarded by reopen_mu
 };
 
 struct AddRequest {
@@ -328,6 +325,15 @@ public:
     // Streams listed in the config file (parity mode convenience; shard
     // configs have none, §6.9 rule 4).
     std::vector<Json> config_streams;
+
+    // Optional test hooks for deterministic concurrency barriers (W1-1c M07/n2/M2).
+    std::function<void(uint32_t)> on_remove_phase1_hook;
+    std::function<void(uint32_t)> on_remove_before_stopped_hook;
+    std::function<void(uint32_t)> on_reopen_before_open_hook;
+    std::function<void(uint32_t)> on_reopen_before_backoff_hook;
+    std::function<void(uint32_t, uint64_t)> on_file_eof_before_reopen_hook;
+    std::function<void()> on_stop_waiting_removes_hook;
+    std::function<void(uint32_t)> on_source_joined_hook;
 
     Backend& backend() { return *backend_; }
     const RuntimeConfig& config() const { return cfg_; }
@@ -382,8 +388,11 @@ private:
     Caps caps_;
     int max_batch_ = 1;
 
-    std::mutex streams_mu_;  // guards streams_ and all user-facing add/remove
+    std::mutex streams_mu_;  // guards streams_, removing_indices_, active_removes_
+    std::condition_variable streams_cv_;
     std::map<uint32_t, std::shared_ptr<StreamState>> streams_;
+    std::set<uint32_t> removing_indices_;
+    size_t active_removes_ = 0;
     std::map<uint32_t, std::shared_ptr<AddRequest>> opening_;
     std::mutex add_mu_;
     std::condition_variable add_cv_;
