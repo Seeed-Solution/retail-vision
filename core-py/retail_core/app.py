@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import signal
 import threading
 import time
@@ -111,7 +112,7 @@ class StreamWorker(threading.Thread):
                     span = frame_times[-1] - frame_times[0]
                     if span > 0:
                         fps = (len(frame_times) - 1) / span
-                mean_inference = sum(inference_times) / len(inference_times)
+                mean_inference = math.fsum(inference_times) / len(inference_times)
                 payload = build_vision_payload(
                     timestamp_ms=time.time() * 1000.0, frame_id=frame_id, fps=fps,
                     inference_time_ms=mean_inference, zone=metrics.snapshot(),
