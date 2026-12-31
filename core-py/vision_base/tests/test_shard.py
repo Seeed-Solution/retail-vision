@@ -637,3 +637,104 @@ def test_shard_config_write_refuses_a_symlinked_path(tmp_path):
         shard.start()
     assert victim.read_text() == "untouched"
     assert not list(state.glob("*.tmp"))
+
+
+class _FrameRecApp(RecordingApp):
+    wants_frames = True
+
+    def __init__(self):
+        super().__init__(snapshot=False)
+        self.frames: list[tuple[str, int]] = []
+
+    def on_frame(self, ctx, res):
+        with self.lock:
+            self.frames.append((ctx.stream_id, res.seq))
+        return []
+
+
+@pytest.mark.parametrize("caps_obj", [
+    {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False},
+    {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False,
+     "file_source": False},
+    {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False,
+     "file_source": 1},
+    {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False,
+     "file_source": "true"},
+])
+def test_file_url_rejected_before_add_when_runtime_lacks_bool_capability(
+        tmp_path, caps_obj):
+    """W1-1c M04: Shard._send_add strictly requires bool file_source=True on
+    client.hello for file: URLs, rolls back, and sends zero 'add' requests."""
+    import json
+    from vision_base.runtime_client import RuntimeError_
+
+    add_log = tmp_path / "adds.jsonl"
+    app = _FrameRecApp()
+    pub = FakePublisher()
+    shard, old = make_shard(app, pub, env={
+        "FAKE_CAPS_JSON": json.dumps(caps_obj),
+        "FAKE_ADD_LOG": str(add_log),
+    })
+    try:
+        start_ready(shard)
+        with pytest.raises(RuntimeError_, match="file_source"):
+            shard.add_stream(StreamSpec("cam-file", "file:///app/samples/a.mp4"))
+        assert "cam-file" not in shard._by_stream_id
+        assert not add_log.exists() or add_log.read_text().strip() == ""
+        # Network streams on the same old runtime still succeed.
+        assert shard.add_stream(StreamSpec("cam-net", "rtsp://cam.local/s1"))["ok"] is True
+        wait_for(lambda: any(s == "cam-net" for s, _ in app.frames),
+                 what="rtsp stream receives frames")
+    finally:
+        cleanup_env(old)
+        shard.stop()
+
+
+def test_file_url_replay_rejected_on_downgraded_runtime_while_rtsp_keeps_running(
+        tmp_path):
+    """W1-1c M04: after restart into a same-minor runtime without
+    caps.file_source=true, file:// replay emits error and sends zero 'add'
+    for it while sibling rtsp:// streams keep replaying and producing frames."""
+    import json
+    caps_file = tmp_path / "caps.json"
+    add_log = tmp_path / "adds.jsonl"
+    caps_file.write_text(json.dumps({
+        "max_contexts": 2, "max_batch": 1, "keypoints": 0,
+        "exclusive_device": False, "file_source": True,
+    }))
+    app = _FrameRecApp()
+    pub = FakePublisher()
+    shard, old = make_shard(app, pub, env={
+        "FAKE_CAPS_FILE": str(caps_file),
+        "FAKE_ADD_LOG": str(add_log),
+        "FAKE_FPS": "20",
+    })
+    try:
+        start_ready(shard)
+        assert shard.add_stream(StreamSpec("cam-file", "file:///app/samples/a.mp4"))["ok"] is True
+        assert shard.add_stream(StreamSpec("cam-net", "rtsp://cam.local/s1"))["ok"] is True
+        wait_for(lambda: any(s == "cam-file" for s, _ in app.frames)
+                 and any(s == "cam-net" for s, _ in app.frames),
+                 what="both streams producing frames")
+
+        # Downgrade next runtime's hello caps (remove file_source) & clear add log
+        caps_file.write_text(json.dumps({
+            "max_contexts": 2, "max_batch": 1, "keypoints": 0,
+            "exclusive_device": False,
+        }))
+        add_log.write_text("")
+        frames_before = sum(1 for s, _ in app.frames if s == "cam-net")
+        shard._client.kill()
+
+        wait_for(lambda: any(
+            s == "cam-file" and st == "error" for s, st in app.states
+        ), timeout_s=15, what="cam-file replay error")
+        wait_for(lambda: sum(1 for s, _ in app.frames if s == "cam-net") > frames_before + 2,
+                 timeout_s=15, what="cam-net resumes frames after restart")
+
+        replayed = [json.loads(l)["id"] for l in add_log.read_text().splitlines() if l.strip()]
+        assert "cam-file" not in replayed
+        assert "cam-net" in replayed
+    finally:
+        cleanup_env(old)
+        shard.stop()

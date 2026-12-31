@@ -16,12 +16,28 @@ from collections import deque
 
 from . import atomicio
 from .hooks import AppHooks, StreamContext
-from .runtime_client import RuntimeClient, RuntimeGone
-from .types import FrameResult, StreamSpec
+from .runtime_client import RuntimeClient, RuntimeError_, RuntimeGone
+from .types import FrameResult, Hello, StreamSpec
 
-__all__ = ["Shard"]
+__all__ = ["Shard", "is_file_stream_url", "require_file_source_capability"]
 
 log = logging.getLogger("vb.shard")
+
+
+def is_file_stream_url(url: object) -> bool:
+    """True for any ASCII case-insensitive ``file:`` stream URL."""
+    return isinstance(url, str) and url.strip().lower().startswith("file:")
+
+
+def require_file_source_capability(hello: Hello | None) -> None:
+    """Require strict boolean ``hello.caps['file_source'] is True`` (W1-1c M04)."""
+    caps = hello.caps if (hello is not None and isinstance(hello.caps, dict)) else {}
+    val = caps.get("file_source")
+    if type(val) is not bool or val is not True:
+        raise RuntimeError_(
+            "runtime does not advertise caps.file_source=true; "
+            "refusing local file:// stream"
+        )
 
 HOOK_BUDGET_WINDOW_S = 10.0
 HOOK_BUDGET_DEFAULT_CORE = 0.10
@@ -213,6 +229,8 @@ class Shard:
 
     def _send_add(self, client: RuntimeClient, ctx: StreamContext, *, first: bool) -> None:
         spec = ctx.spec
+        if is_file_stream_url(spec.url):
+            require_file_source_capability(client.hello)
         stream = {"index": ctx.index, "id": spec.stream_id, "url": spec.url,
                   "name": spec.name, "transport": spec.transport,
                   "score_threshold": spec.score_threshold,
