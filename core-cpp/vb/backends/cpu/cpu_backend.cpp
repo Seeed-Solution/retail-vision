@@ -6,6 +6,7 @@
 // are safe for concurrent Run() calls, so every InferenceContext shares it.
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -189,8 +190,8 @@ bool parse_cpu_config(const Json& j, CpuParsedCfg& out, std::string& err, bool c
         if (mp == j.end() || !mp->is_string() || mp->get<std::string>().empty()) { err = "cpu backend requires backend.model_path"; return false; }
         out.model_path = mp->get<std::string>();
         if (auto it = j.find("intra_threads"); it != j.end()) {
-            if (!it->is_number_integer() || it->get<int64_t>() < 1 || it->get<int64_t>() > 1024) { err = "backend.intra_threads must be positive integer"; return false; }
-            out.intra_threads = static_cast<int>(it->get<int64_t>());
+            if (!it->is_number_integer() || it->get<int64_t>() < INT_MIN || it->get<int64_t>() > INT_MAX) { err = "backend.intra_threads must be integer"; return false; }
+            out.intra_threads = std::max(1, static_cast<int>(it->get<int64_t>()));
         }
         if (auto sh = j.find("model_sha256"); sh != j.end()) {
             if (!sh->is_string()) { err = "backend.model_sha256 must be string"; return false; }

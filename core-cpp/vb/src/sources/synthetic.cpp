@@ -388,14 +388,13 @@ bool validate_synthetic_backend_json(const std::string& json, std::string& dec_o
     try {
         if (json.empty()) return true;
         Json j = json_parse(json); if (!j.is_object()) { err = "synthetic backend json must be object"; return false; }
-        auto chk_int = [&](const char* k, int64_t lo, int64_t hi) {
+        auto chk_int = [&](const char* k) {
             auto it = j.find(k); if (it == j.end()) return true;
-            if (!it->is_number_integer() || it->get<int64_t>() < lo || it->get<int64_t>() > hi) { err = std::string("backend.") + k + " must be integer"; return false; }
+            if (!it->is_number_integer() || it->get<int64_t>() < INT_MIN || it->get<int64_t>() > INT_MAX) { err = std::string("backend.") + k + " must be integer"; return false; }
             return true;
         };
-        if (!chk_int("max_batch", 1, 1024) || !chk_int("model_w", 1, kSyntheticMaxDim) ||
-            !chk_int("model_h", 1, kSyntheticMaxDim) || !chk_int("boxes", 0, 100000)) return false;
-        if (auto it = j.find("infer_ms"); it != j.end() && (!it->is_number() || !std::isfinite(it->get<double>()) || it->get<double>() < 0.0)) { err = "backend.infer_ms must be non-negative number"; return false; }
+        if (!chk_int("max_batch") || !chk_int("model_w") || !chk_int("model_h") || !chk_int("boxes")) return false;
+        if (auto it = j.find("infer_ms"); it != j.end() && (!it->is_number() || !std::isfinite(it->get<double>()))) { err = "backend.infer_ms must be finite number"; return false; }
         if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
             if (!dj->is_object()) { err = "backend.decoder must be object"; return false; }
             if (auto t = dj->find("type"); t != dj->end()) { if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; } dec_out = t->get<std::string>(); }
