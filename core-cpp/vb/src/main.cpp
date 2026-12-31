@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     const char* output = nullptr;
     const char* offline_export = nullptr;
     double max_seconds = 0.0, open_timeout_s = 0.0;
-    bool has_max_s = false, has_open_s = false, has_version = false, has_frames = false, has_fe = false, has_se = false;
+    bool has_max_s = false, has_open_s = false, has_version = false, has_live_opt = false;
     int ipc_fd = -1, frames = 50, frame_every = 0, status_every = -1;
     bool standalone = false, dev = false;  // §6.12 dev-mode raw tensor passthrough
     auto parse_pos = [](const char* s, double& out) {
@@ -220,17 +220,17 @@ int main(int argc, char** argv) {
         } else if (a == "--open-timeout-s") {
             has_open_s = true; if (!parse_pos(next(), open_timeout_s)) { std::fprintf(stderr, "invalid --open-timeout-s\n"); return 2; }
         } else if (a == "--frame-every") {
-            has_fe = true; frame_every = std::atoi(next());
+            has_live_opt = true; frame_every = std::atoi(next());
         } else if (a == "--status-every") {
-            has_se = true; status_every = std::atoi(next());
+            has_live_opt = true; status_every = std::atoi(next());
         } else if (a == "--config") {
             config_path = next();
         } else if (a == "--parity") {
             parity_dir = next();
         } else if (a == "--ipc-fd") {
-            ipc_fd = std::atoi(next());
+            has_live_opt = true; ipc_fd = std::atoi(next());
         } else if (a == "--frames") {
-            has_frames = true; frames = std::atoi(next());
+            has_live_opt = true; frames = std::atoi(next());
         } else {
             std::fprintf(stderr, "unknown arg: %s\n", a.c_str());
             return 2;
@@ -248,8 +248,8 @@ int main(int argc, char** argv) {
     }
     if ((has_max_s || has_open_s) && !offline_export) { std::fprintf(stderr, "--max-seconds/--open-timeout-s require --offline-export\n"); return 2; }
     if (offline_export) {
-        if (!*offline_export || !config_path || !*config_path || standalone || listen_path || ipc_fd >= 0 ||
-            parity_dir || dev || output || has_version || has_frames || has_fe || has_se) {
+        if (!*offline_export || !config_path || !*config_path || standalone || listen_path ||
+            parity_dir || dev || output || has_version || has_live_opt) {
             std::fprintf(stderr, "invalid --offline-export arguments or conflicting flags\n"); return 2;
         }
         return vb::run_offline_export({config_path, offline_export, max_seconds, open_timeout_s});

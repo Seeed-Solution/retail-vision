@@ -2,7 +2,6 @@
 #include "sources/offline_source.h"
 #include <map>
 #include <mutex>
-#include "vb/json.h"
 namespace vb {
 namespace {
 std::mutex& reg_mu() { static std::mutex m; return m; }
@@ -19,19 +18,7 @@ std::unique_ptr<OfflineSource> make_cpu_offline(const OfflineSourceSpec& s, std:
 }
 bool syn_prep(const std::string& json, EffectivePreprocess& out, std::string& err) {
     out = EffectivePreprocess{}; out.decoder_type = "synthetic"; out.model_id = "synthetic"; out.model_sha256_null = true;
-    try {
-        if (!json.empty()) {
-            Json j = json_parse(json);
-            if (auto d = j.find("decoder"); d != j.end() && !d->is_null()) {
-                if (!d->is_object()) { err = "decoder must be object"; return false; }
-                if (auto t = d->find("type"); t != d->end() && !t->is_null()) {
-                    if (!t->is_string()) { err = "decoder.type must be string"; return false; }
-                    out.decoder_type = t->get<std::string>();
-                }
-            }
-        }
-        return true;
-    } catch (const std::exception& e) { err = e.what(); return false; }
+    return validate_synthetic_backend_json(json, out.decoder_type, err);
 }
 const bool kReg = [] {
     register_offline_source("synthetic", &make_synthetic_offline_source);
