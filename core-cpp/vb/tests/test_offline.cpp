@@ -1,5 +1,6 @@
 // M0-PR2 offline export & GStreamer PadState Release/ASan/TSan tests.
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -32,45 +33,26 @@
 using vb::Json;
 namespace {
 std::string g_bin, g_onnx, g_tmp;
-void write_text(const std::string& p, const std::string& s) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc); CHECK(static_cast<bool>(f));
-    f.write(s.data(), static_cast<std::streamsize>(s.size())); CHECK(static_cast<bool>(f));
-}
+void write_text(const std::string& p, const std::string& s) { std::ofstream f(p, std::ios::binary | std::ios::trunc); CHECK(static_cast<bool>(f)); f.write(s.data(), static_cast<std::streamsize>(s.size())); CHECK(static_cast<bool>(f)); }
 bool exists(const std::string& p) { struct stat st{}; return ::lstat(p.c_str(), &st) == 0; }
-std::vector<Json> read_jsonl(const std::string& p) {
-    std::ifstream f(p); CHECK(static_cast<bool>(f)); std::vector<Json> out; std::string l;
-    while (std::getline(f, l)) if (!l.empty()) out.push_back(vb::json_parse(l));
-    return out;
-}
+std::vector<Json> read_jsonl(const std::string& p) { std::ifstream f(p); CHECK(static_cast<bool>(f)); std::vector<Json> out; for (std::string l; std::getline(f, l);) if (!l.empty()) out.push_back(vb::json_parse(l)); return out; }
 int run_subproc(const std::vector<std::string>& args, int stdout_fd = -1) {
     pid_t pid = ::fork(); CHECK(pid >= 0);
-    if (pid == 0) {
-        if (stdout_fd >= 0) { ::dup2(stdout_fd, STDOUT_FILENO); ::close(stdout_fd); }
-        std::vector<char*> av; for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str())); av.push_back(nullptr);
-        ::execv(av[0], av.data()); _exit(127);
-    }
-    int st = 0; while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    if (pid == 0) { if (stdout_fd >= 0) { ::dup2(stdout_fd, STDOUT_FILENO); ::close(stdout_fd); } std::vector<char*> av; for (const auto& a : args) av.push_back(const_cast<char*>(a.c_str())); av.push_back(nullptr); ::execv(av[0], av.data()); _exit(127); }
+    int st = 0; while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {} return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
 }
 std::string syn_cfg(const std::string& name, int frames) {
     const std::string p = g_tmp + "/" + name;
-    write_text(p, R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"cam0","url":"synthetic://?frames=)" + std::to_string(frames) + R"(&w=64&h=64&fps=10"}]})");
-    return p;
+    write_text(p, R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"cam0","url":"synthetic://?frames=)" + std::to_string(frames) + R"(&w=64&h=64&fps=10"}]})"); return p;
 }
 void check_proc_sigblk(pid_t pid) {
-    std::string dir = "/proc/" + std::to_string(pid) + "/task";
-    DIR* d = ::opendir(dir.c_str()); CHECK(d != nullptr); int checked = 0;
+    std::string dir = "/proc/" + std::to_string(pid) + "/task"; DIR* d = ::opendir(dir.c_str()); CHECK(d != nullptr); int checked = 0;
     for (dirent* e = ::readdir(d); e; e = ::readdir(d)) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        std::ifstream f(dir + "/" + e->d_name + "/status"); std::string l;
-        while (std::getline(f, l)) {
-            if (l.rfind("SigBlk:", 0) == 0) {
-                unsigned long long m = std::strtoull(l.c_str() + 7, nullptr, 16);
-                CHECK((m & 0x4002ULL) == 0x4002ULL); ++checked;
-            }
-        }
+        std::ifstream f(dir + "/" + e->d_name + "/status");
+        for (std::string l; std::getline(f, l);) if (l.rfind("SigBlk:", 0) == 0) { CHECK((std::strtoull(l.c_str() + 7, nullptr, 16) & 0x4002ULL) == 0x4002ULL); ++checked; }
     }
-    ::closedir(d); CHECK(checked >= 1);
+    ::closedir(d); CHECK(checked >= 2);
 }
 void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts_src, bool sha_null) {
     CHECK(recs.size() >= 2); uint64_t nf = 0; int64_t prev_pts = -1;
@@ -79,16 +61,17 @@ void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts
         CHECK(!j.at("source").get<std::string>().empty() && !j.at("stream_id").get<std::string>().empty());
         CHECK(j.at("stream_epoch").get<int64_t>() >= 0 && j.at("presentation_index").get<uint64_t>() == nf);
         int64_t pts = j.at("media_pts_ns").get<int64_t>(); CHECK(pts >= 0 && (prev_pts < 0 || pts >= prev_pts)); prev_pts = pts;
-        CHECK(j.at("src_w").get<int>() > 0 && j.at("src_h").get<int>() > 0 && j.at("model_input_hw").size() == 2);
+        const auto& hw = j.at("model_input_hw");
+        CHECK(j.at("src_w").get<int>() > 0 && j.at("src_h").get<int>() > 0 && hw.size() == 2 && hw[0].get<int>() > 0 && hw[1].get<int>() > 0);
         const Json& lb = j.at("letterbox");
         CHECK(lb.at("scale").get<double>() > 0.0 && lb.at("pad_x").get<double>() >= 0.0 && lb.at("pad_y").get<double>() >= 0.0);
         CHECK(lb.at("align").get<std::string>() == "center" || lb.at("align").get<std::string>() == "top_left");
         CHECK_STREQ(j.at("coord_space").get<std::string>(), "source_norm_xyxy");
         CHECK(std::isfinite(j.at("inference_ms").get<double>()) && j.at("inference_ms").get<double>() >= 0.0);
         for (const auto& d : j.at("detections")) {
-            CHECK(d.contains("box") && !d.contains("bbox") && d.at("class_id").get<int>() >= 0);
-            const auto& b = d.at("box");
-            CHECK(b.size() == 4 && b[0].get<double>() >= 0.0 && b[2].get<double>() <= 1.0 && b[2].get<double>() > b[0].get<double>() && b[3].get<double>() > b[1].get<double>());
+            double sc = d.at("score").get<double>(); const auto& b = d.at("box");
+            CHECK(d.contains("box") && !d.contains("bbox") && d.at("class_id").get<int>() >= 0 && std::isfinite(sc) && sc >= 0.0 && sc <= 1.0);
+            CHECK(b.size() == 4 && b[0].get<double>() >= 0.0 && b[1].get<double>() >= 0.0 && b[2].get<double>() <= 1.0 && b[3].get<double>() <= 1.0 && b[2].get<double>() > b[0].get<double>() && b[3].get<double>() > b[1].get<double>());
         }
         ++nf;
     }
@@ -98,10 +81,10 @@ void validate_native_jsonl(const std::vector<Json>& recs, const std::string& pts
     CHECK_STREQ(e.at("frame_completeness").get<std::string>(), "decoded_complete");
     CHECK(!e.at("backend").get<std::string>().empty() && !e.at("decode_path").get<std::string>().empty());
     if (sha_null) { CHECK(e.at("model_sha256").is_null()); CHECK_STREQ(e.at("model_id").get<std::string>(), "synthetic"); }
-    else CHECK(e.at("model_sha256").is_string() && e.at("model_sha256").get<std::string>().size() == 64);
-    const Json& pr = e.at("preprocess");
+    else { const auto sh = e.at("model_sha256").get<std::string>(); CHECK(sh.size() == 64); for (unsigned char c : sh) CHECK(std::isxdigit(c) != 0); }
+    const Json& pr = e.at("preprocess"); const auto& phw = pr.at("model_input_hw");
     for (const char* k : {"color_order", "divide", "align", "pad_value", "model_input_hw", "score_threshold", "nms_threshold", "decoder_type"}) CHECK(pr.contains(k));
-    CHECK(pr.at("divide").is_number() && pr.at("divide").get<double>() > 0.0);
+    CHECK(phw.size() == 2 && phw[0].get<int>() > 0 && phw[1].get<int>() > 0 && pr.at("divide").is_number() && pr.at("divide").get<double>() > 0.0);
     CHECK_STREQ(pr.at("pts_source").get<std::string>(), pts_src);
 }
 
@@ -139,28 +122,39 @@ void test_oexcl_and_cli_safety() {
     CHECK(vb::run_offline_export({fifo, g_tmp + "/never.jsonl", 0, 0}, &ops) == 2 && !exists(g_tmp + "/never.jsonl"));
     const std::string scfg = g_tmp + "/sock_in.json"; write_text(scfg, R"({"backend":{"name":"cpu"},"streams":[{"stream_id":"a","url":"file://)" + sock + R"("}]})");
     CHECK(vb::run_offline_export({scfg, g_tmp + "/sock_out.jsonl", 0, 0}, &ops) == 2); ::close(sfd);
-    const char* bads[] = {
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1"},{"stream_id":"a","url":"synthetic://?frames=1"}]})",
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1","options":{"roi_crop":[0,0,1,1]}}]})",
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1","options":{"max_fps":5}}]})",
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1","loop":true}]})",
-        R"({"dev":true,"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1"}]})",
-        R"({"dev":{"other":1},"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1"}]})",
-        R"({"dev":{"raw_tensors":false},"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1"}]})",
-        R"({"dev":{"raw_tensors":"false"},"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?frames=1"}]})",
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"synthetic://?w=64&h=64"}]})",
-        R"({"backend":{"name":"synthetic"},"streams":[{"stream_id":"a","url":"rtsp://127.0.0.1/s"}]})",
+    const std::string b0 = R"("backend":{"name":"synthetic"},)", s1 = R"("streams":[{"stream_id":"a","url":"synthetic://?frames=1"}]})";
+    const std::string bads[] = {
+        "{" + b0 + R"("streams":[{"stream_id":"a","url":"synthetic://?frames=1"},{"stream_id":"a","url":"synthetic://?frames=1"}]})",
+        "{" + b0 + R"("streams":[{"stream_id":"a","url":"synthetic://?frames=1","options":{"roi_crop":[0,0,1,1]}}]})",
+        "{" + b0 + R"("streams":[{"stream_id":"a","url":"synthetic://?frames=1","options":{"max_fps":5}}]})",
+        "{" + b0 + R"("streams":[{"stream_id":"a","url":"synthetic://?frames=1","loop":true}]})",
+        R"({"dev":true,)" + b0 + s1, R"({"dev":{"other":1},)" + b0 + s1, R"({"dev":{"raw_tensors":false},)" + b0 + s1, R"({"dev":{"raw_tensors":"false"},)" + b0 + s1,
+        "{" + b0 + R"("streams":[{"stream_id":"a","url":"synthetic://?w=64&h=64"}]})", "{" + b0 + R"("streams":[{"stream_id":"a","url":"rtsp://127.0.0.1/s"}]})",
+        R"({"open_timeout_s":"bad",)" + b0 + s1, R"({"runtime":{"open_timeout_s":"bad"},)" + b0 + s1,
     };
-    for (int i = 0; i < 10; ++i) { std::string bc = g_tmp + "/b" + std::to_string(i) + ".json", bo = g_tmp + "/bo" + std::to_string(i) + ".jsonl"; write_text(bc, bads[i]); CHECK(vb::run_offline_export({bc, bo, 0, 0}, &ops) == 2 && !exists(bo)); }
+    for (int i = 0; i < 12; ++i) { std::string bc = g_tmp + "/b" + std::to_string(i) + ".json", bo = g_tmp + "/bo" + std::to_string(i) + ".jsonl"; write_text(bc, bads[i]); CHECK(vb::run_offline_export({bc, bo, 0, 0}, &ops) == 2 && !exists(bo)); }
     for (auto& av : std::vector<std::vector<std::string>>{
              {g_bin, "--offline-export", g_tmp + "/c1.jsonl", "--standalone", "--config", cfg}, {g_bin, "--offline-export", g_tmp + "/c2.jsonl", "--dev", "--config", cfg},
              {g_bin, "--offline-export", g_tmp + "/c3.jsonl", "--frames", "1", "--config", cfg}, {g_bin, "--offline-export", g_tmp + "/c4.jsonl", "--version", "--config", cfg},
              {g_bin, "--offline-export", g_tmp + "/c5.jsonl", "--frame-every", "1", "--config", cfg}, {g_bin, "--offline-export", g_tmp + "/c6.jsonl", "--status-every", "1", "--config", cfg},
              {g_bin, "--offline-export", g_tmp + "/c7.jsonl", "--max-seconds", "1e30", "--config", cfg}, {g_bin, "--offline-export", g_tmp + "/c8.jsonl", "--open-timeout-s", "1e30", "--config", cfg},
-             {g_bin, "--max-seconds", "1", "--config", cfg}}) CHECK(run_subproc(av) == 2);
-    const std::string bdiv = g_tmp + "/bad_div.json"; write_text(bdiv, R"({"backend":{"name":"cpu","input":{"divide":"bad"}},"streams":[{"stream_id":"a","url":"synthetic://?frames=1&w=64&h=64"}]})");
-    int pp[2]; CHECK(::pipe(pp) == 0 && run_subproc({g_bin, "--offline-export", "-", "--config", bdiv}, pp[1]) == 2 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0); ::close(pp[0]); ::close(pp[1]);
-    std::printf("offline[2]: O_EXCL, M01 dev, M02 pipe-flag, m01 CLI & m02 socket OK\n");
+             {g_bin, "--offline-export", g_tmp + "/c9.jsonl", "--ipc-fd", "-1", "--config", cfg}, {g_bin, "--max-seconds", "1", "--config", cfg}}) CHECK(run_subproc(av) == 2);
+    CHECK(!exists(g_tmp + "/c9.jsonl"));
+    const std::string dm = g_tmp + "/m.onnx"; write_text(dm, "x");
+    const std::string cp = R"({"backend":{"name":"cpu","model_path":")" + dm + R"(",)";
+    const std::string m2_cfgs[] = {
+        cp + R"("input":{"divide":"bad"}},)" + s1, cp + R"("intra_threads":"bad"},)" + s1, cp + R"("intra_threads":null},)" + s1,
+        cp + R"("model_sha256":1},)" + s1, R"({"backend":{"name":"cpu","model_path":null},)" + s1, R"({"backend":{"name":"synthetic","boxes":"bad"},)" + s1,
+    };
+    for (int i = 0; i < 6; ++i) {
+        const std::string mc = g_tmp + "/m2_" + std::to_string(i) + ".json", mo = g_tmp + "/m2o_" + std::to_string(i) + ".jsonl"; write_text(mc, m2_cfgs[i]);
+        int pp[2]; CHECK(::pipe(pp) == 0 && run_subproc({g_bin, "--offline-export", "-", "--config", mc}, pp[1]) == 2 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0);
+        ::close(pp[0]); ::close(pp[1]); CHECK(run_subproc({g_bin, "--offline-export", mo, "--config", mc}) == 2 && !exists(mo));
+    }
+    { int pp[2]; CHECK(::pipe(pp) == 0); vb::OfflineOps to; to.skip_sigmask = true; to.stdout_fd_override = pp[1];
+      to.backend_factory = [](const std::string&, const std::string&, std::string&) -> std::unique_ptr<vb::Backend> { throw std::runtime_error("boom"); };
+      CHECK(vb::run_offline_export({cfg, "-", 0, 0}, &to) == 1 && (::fcntl(pp[1], F_GETFL) & O_NONBLOCK) == 0); ::close(pp[0]); ::close(pp[1]); }
+    std::printf("offline[2]: O_EXCL, M01 dev, M02 full-backend+throw, m01 CLI+ot & m02 socket OK\n");
 }
 
 void test_pipe_pollerr_and_cancel_tail() {
@@ -194,13 +188,10 @@ void test_pipe_pollerr_and_cancel_tail() {
 }
 
 struct ClockJumpOpenSrc : vb::OfflineSource {
-    std::function<void()> on_open;
-    explicit ClockJumpOpenSrc(std::function<void()> fn) : on_open(std::move(fn)) {}
+    std::function<void()> on_open; explicit ClockJumpOpenSrc(std::function<void()> fn) : on_open(std::move(fn)) {}
     bool open(const vb::OfflineStopCheck&, std::string&) override { on_open(); return true; }
     vb::OfflineReadStatus read(vb::OfflineFrame&, int, const vb::OfflineStopCheck&, std::string&) override { return vb::OfflineReadStatus::Eof; }
-    void close() override {}
-    const char* decode_path() const override { return "synthetic"; }
-    const char* pts_source() const override { return "synthetic_generated"; }
+    void close() override {} const char* decode_path() const override { return "synthetic"; } const char* pts_source() const override { return "synthetic_generated"; }
 };
 
 void test_latch_and_commit_barriers() {
@@ -245,10 +236,8 @@ void test_latch_and_commit_barriers() {
 
 struct FailCtx : vb::InferenceContext { int infer(const vb::FrameBuf* const*, size_t, float, float, vb::DetectionResult*, std::string& e) override { e = "fail0"; return -1; } };
 struct FailBackend : vb::Backend {
-    const char* name() const override { return "synthetic"; }
-    vb::Caps caps() const override { return {}; }
-    std::pair<int, int> model_hw() const override { return {64, 64}; }
-    std::string model_sha256() const override { return ""; }
+    const char* name() const override { return "synthetic"; } vb::Caps caps() const override { return {}; }
+    std::pair<int, int> model_hw() const override { return {64, 64}; } std::string model_sha256() const override { return ""; }
     std::unique_ptr<vb::FrameSource> create_source(const vb::StreamSpec&, std::string&) override { return nullptr; }
     std::unique_ptr<vb::InferenceContext> create_context(int, std::string&) override { return std::make_unique<FailCtx>(); }
 };
@@ -264,12 +253,16 @@ void test_signals_and_zero_frame_vs_first_infer() {
         int rc = vb::run_offline_export({cfg, g_tmp + "/late.jsonl", 0, 0}, &ro); ::kill(::getpid(), SIGTERM); _exit((rc == 0 && ok.load()) ? 0 : 99);
     }
     int st = 0; while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {} CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    const std::string o0 = g_tmp + "/z0.jsonl", o1 = g_tmp + "/f0.jsonl"; vb::OfflineOps ops; ops.skip_sigmask = true;
-    CHECK(vb::run_offline_export({cfg0, o0, 0, 0}, &ops) == 1 && read_jsonl(o0).empty());
-    ops.backend_factory = [](const std::string&, const std::string&, std::string&) { return std::make_unique<FailBackend>(); };
-    CHECK(vb::run_offline_export({cfg, o1, 0, 0}, &ops) == 1);
-    auto r1 = read_jsonl(o1);
-    CHECK(r1.size() == 1 && r1[0].at("total_frames").get<uint64_t>() == 0 && r1[0].at("eof_reason").get<std::string>() == "error" && r1[0].at("frame_completeness").get<std::string>() == "incomplete");
+    { const std::string o0 = g_tmp + "/z0.jsonl", o1 = g_tmp + "/f0.jsonl"; vb::OfflineOps ops; ops.skip_sigmask = true;
+      int ceio = 0; ops.close_fd = [&](int fd) { ::close(fd); ++ceio; errno = EIO; return -1; };
+      CHECK(vb::run_offline_export({cfg0, o0, 0, 0}, &ops) == 1 && ceio == 1 && read_jsonl(o0).empty());
+      int pp[2]; CHECK(::pipe(pp) == 0); int w = 0; vb::OfflineOps rfo; rfo.skip_sigmask = true; rfo.stdout_fd_override = pp[1];
+      rfo.write_fd = [&](int fd, const void* b, size_t n) { ssize_t r = ::write(fd, b, n); if (++w == 3) ::close(fd); return r; };
+      CHECK(vb::run_offline_export({cfg, "-", 0, 0}, &rfo) == 1); ::close(pp[0]);
+      ops.close_fd = nullptr; ops.backend_factory = [](const std::string&, const std::string&, std::string&) { return std::make_unique<FailBackend>(); };
+      CHECK(vb::run_offline_export({cfg, o1, 0, 0}, &ops) == 1);
+      auto r1 = read_jsonl(o1);
+      CHECK(r1.size() == 1 && r1[0].at("total_frames").get<uint64_t>() == 0 && r1[0].at("eof_reason").get<std::string>() == "error" && r1[0].at("frame_completeness").get<std::string>() == "incomplete"); }
     std::printf("offline[5]: sigmask /proc inheritance, late signal exit 0 & 0-frame vs first-infer OK\n");
 }
 #if defined(VB_WITH_GST)
@@ -303,12 +296,7 @@ void test_gst_real_media() {
           std::string err; auto src = vb::create_offline_source({"file://" + ren, "cpu", fd, 64, 64}, err);
           CHECK(src && std::string(src->pts_source()) == "media_pts" && src->open([] { return false; }, err));
           int n = 0; int64_t prev = -1;
-          for (;;) {
-              vb::OfflineFrame fr; auto s = src->read(fr, 2000, [] { return false; }, err);
-              if (s == vb::OfflineReadStatus::Eof) break;
-              CHECK(s == vb::OfflineReadStatus::Frame && fr.orig_w == 160 && fr.orig_h == 120 && fr.media_pts_ns >= prev);
-              prev = fr.media_pts_ns; ++n;
-          }
+          for (;;) { vb::OfflineFrame fr; auto s = src->read(fr, 2000, [] { return false; }, err); if (s == vb::OfflineReadStatus::Eof) break; CHECK(s == vb::OfflineReadStatus::Frame && fr.orig_w == 160 && fr.orig_h == 120 && fr.media_pts_ns >= prev); prev = fr.media_pts_ns; ++n; }
           src->close(); CHECK(n == 9); _exit(0);
       }
       int ws = 0; while (::waitpid(pid, &ws, 0) < 0 && errno == EINTR) {} CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0); }
@@ -326,12 +314,7 @@ void test_gst_real_media() {
         auto src = vb::create_offline_source({"file://" + p, "cpu", fd, 64, 64}, err); CHECK(src != nullptr);
         if (!src->open([] { return false; }, err)) { src->close(); return -1; }
         nf = 0; pts.clear();
-        for (;;) {
-            vb::OfflineFrame fr; auto s = src->read(fr, 2000, [] { return false; }, err);
-            if (s == vb::OfflineReadStatus::Eof) { src->close(); return 0; }
-            if (s == vb::OfflineReadStatus::Error) { src->close(); return -2; }
-            CHECK(s == vb::OfflineReadStatus::Frame); pts.push_back(fr.media_pts_ns); ++nf;
-        }
+        for (;;) { vb::OfflineFrame fr; auto s = src->read(fr, 2000, [] { return false; }, err); if (s == vb::OfflineReadStatus::Eof) { src->close(); return 0; } if (s == vb::OfflineReadStatus::Error) { src->close(); return -2; } CHECK(s == vb::OfflineReadStatus::Frame); pts.push_back(fr.media_pts_ns); ++nf; }
     };
     int nf = 0; std::vector<int64_t> pts;
     CHECK(dec(m_vfr, nf, pts) == 0 && nf >= 8 && pts[4] - pts[3] > pts[1] - pts[0]);
@@ -346,14 +329,22 @@ void test_gst_real_media() {
     write_text(ccfg, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"("},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
     CHECK(run_subproc({g_bin, "--offline-export", cout, "--config", ccfg}) == 0);
     auto crecs = read_jsonl(cout); validate_native_jsonl(crecs, "media_pts", false); CHECK(crecs.size() == 10);
-    // M05: divide=1e80 -> exit 2; divide=1e-8 -> exit 0 with eof.preprocess.divide > 0
-    const std::string d80 = g_tmp + "/d80.json", d8 = g_tmp + "/d8.json", d8o = g_tmp + "/d8.jsonl";
+    // M05 + R2-m05: divide=1e80 -> exit 2; divide/score/nms=1e-8 -> exit 0 faithful float round-trip
+    const std::string d80 = g_tmp + "/d80.json", d8 = g_tmp + "/d8.json", d8o = g_tmp + "/d8.jsonl", ms = g_tmp + "/ms.json";
     write_text(d80, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"(","input":{"divide":1e80}},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
     CHECK(run_subproc({g_bin, "--offline-export", g_tmp + "/d80.jsonl", "--config", d80}) == 2 && !exists(g_tmp + "/d80.jsonl"));
-    write_text(d8, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"(","input":{"divide":1e-8}},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
+    write_text(d8, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"(","score_threshold":1e-8,"nms_threshold":1e-8,"input":{"divide":1e-8}},"streams":[{"stream_id":"cam0","url":"file://)" + m_aac + R"("}]})");
     CHECK(run_subproc({g_bin, "--offline-export", d8o, "--config", d8}) == 0);
     auto d8r = read_jsonl(d8o); validate_native_jsonl(d8r, "media_pts", false);
-    CHECK(d8r.back().at("preprocess").at("divide").get<double>() > 0.0);
+    const double f8 = static_cast<double>(static_cast<float>(1e-8)); const Json& d8p = d8r.back().at("preprocess");
+    CHECK_NEAR(d8p.at("divide").get<double>(), f8, 1e-14); CHECK_NEAR(d8p.at("score_threshold").get<double>(), f8, 1e-14); CHECK_NEAR(d8p.at("nms_threshold").get<double>(), f8, 1e-14);
+    // m04: live real CPU subprocess /proc/<pid>/task/*/status SigBlk across >=2 threads
+    write_text(ms, R"({"backend":{"name":"cpu","model_path":")" + g_onnx + R"("},"streams":[{"stream_id":"s0","url":"file://)" + m_aac + R"("},{"stream_id":"s1","url":"file://)" + m_aac + R"("},{"stream_id":"s2","url":"file://)" + m_aac + R"("},{"stream_id":"s3","url":"file://)" + m_aac + R"("}]})");
+    int sp[2]; CHECK(::pipe(sp) == 0); pid_t cpid = ::fork(); CHECK(cpid >= 0);
+    if (cpid == 0) { ::close(sp[0]); ::dup2(sp[1], STDOUT_FILENO); ::close(sp[1]); ::execl(g_bin.c_str(), g_bin.c_str(), "--offline-export", "-", "--config", ms.c_str(), nullptr); _exit(127); }
+    ::close(sp[1]); std::string fline; char ch = 0; while (::read(sp[0], &ch, 1) == 1 && ch != '\n') fline.push_back(ch);
+    CHECK(!fline.empty()); check_proc_sigblk(cpid); ::kill(cpid, SIGTERM); while (::read(sp[0], &ch, 1) > 0) {} ::close(sp[0]);
+    int wst = 0; while (::waitpid(cpid, &wst, 0) < 0 && errno == EINTR) {} CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 143);
 #endif
     std::printf("offline[6]: GStreamer B-frame(9)+AAC, M04 fd, M05 divide, PTS reject, VFR, dual, audio, trunc OK\n");
 }
@@ -383,13 +374,8 @@ void test_pad_state_concurrency() {
 }  // namespace
 int main(int argc, char** argv) {
     CHECK(argc >= 2); bool unit_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--unit-only") unit_only = true;
-        else if (g_bin.empty()) g_bin = argv[i];
-        else if (g_onnx.empty()) g_onnx = argv[i];
-    }
-    CHECK(!g_bin.empty());
-    g_tmp = "/tmp/vb_test_offline_" + std::to_string(::getpid()); CHECK(::mkdir(g_tmp.c_str(), 0755) == 0);
+    for (int i = 1; i < argc; ++i) { if (std::string(argv[i]) == "--unit-only") unit_only = true; else if (g_bin.empty()) g_bin = argv[i]; else if (g_onnx.empty()) g_onnx = argv[i]; }
+    CHECK(!g_bin.empty()); g_tmp = "/tmp/vb_test_offline_" + std::to_string(::getpid()); CHECK(::mkdir(g_tmp.c_str(), 0755) == 0);
     test_inv_geom_and_format(); test_oexcl_and_cli_safety(); test_pipe_pollerr_and_cancel_tail();
     test_latch_and_commit_barriers(); test_signals_and_zero_frame_vs_first_infer();
 #if defined(VB_WITH_GST)
