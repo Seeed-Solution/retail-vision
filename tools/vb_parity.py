@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import decimal
 from decimal import Decimal
 import importlib
+import io
 import json
 import math
 import os
@@ -763,12 +764,12 @@ def _validate_output_plan(
     return exec_files, exec_dirs
 
 
-def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
+def _write_bytes_atomic(out_path: pathlib.Path, payload: bytes) -> None:
     exec_path = _exec_file_path(out_path, "output")
     exec_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: pathlib.Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=exec_path.parent, prefix=f".{exec_path.name}.", suffix=".tmp", delete=False) as tf:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=exec_path.parent, prefix=f".{exec_path.name}.", suffix=".tmp", delete=False) as tf:
             tmp_path = pathlib.Path(tf.name)
             tf.write(payload); tf.flush(); os.fsync(tf.fileno())
         os.replace(tmp_path, exec_path)
@@ -779,6 +780,10 @@ def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
+    _write_bytes_atomic(out_path, payload.encode("utf-8"))
 
 
 def _render_diff_images(
@@ -797,7 +802,7 @@ def _render_diff_images(
     in_paths = list(output_plan[0]) if output_plan is not None else []
     file_outs = (list(output_plan[1]) if output_plan is not None else []) + [("diff_image", out_png) for _, _, _, out_png in planned]
     dir_outs = [("--render-diff-dir", render_dir)] if render_dir is not None else []
-    exec_files, exec_dirs = _validate_output_plan(in_paths, file_outs, dir_outs) if (file_outs or dir_outs) else ({}, {})
+    exec_files, _ = _validate_output_plan(in_paths, file_outs, dir_outs) if (file_outs or dir_outs) else ({}, {})
     if render_dir is None:
         return {"status": "disabled", "reason": None, "rendered": []}
     if video_path is None or not video_path.is_file():
@@ -810,26 +815,27 @@ def _render_diff_images(
         return {"status": "skipped", "reason": "PIL (Pillow) not installed", "rendered": []}
     if pair_by != "pts" or pts_origin != "absolute" or ref.pts_source != "media_pts" or got.pts_source != "media_pts":
         return {"status": "skipped", "reason": "original media_pts not verifiable in current mode", "rendered": []}
-    exec_dirs[("--render-diff-dir", render_dir)].mkdir(parents=True, exist_ok=True)
     rendered: list[str] = []
     for item, rf, gf, raw_png in planned:
         assert rf.media_pts_ns is not None
         out_png = exec_files[("diff_image", raw_png)]
-        if out_png.is_symlink() or out_png.exists():
-            out_png.unlink()
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(cmd, capture_output=True, timeout=30)
         except subprocess.TimeoutExpired:
             continue
-        if proc.returncode != 0 or not out_png.is_file():
+        if proc.returncode != 0 or not proc.stdout:
             continue
-        with pil_img.open(out_png) as img:
-            rgb = img.convert("RGB"); draw, (w, h) = pil_draw.Draw(rgb), rgb.size
-            for dets, color in ((rf.detections, (0, 255, 0)), (gf.detections, (255, 0, 0))):
-                for d in dets:
-                    draw.rectangle([d.box[0] * w, d.box[1] * h, d.box[2] * w, d.box[3] * h], outline=color, width=2)
-            rgb.save(out_png)
+        try:
+            with pil_img.open(io.BytesIO(proc.stdout)) as img:
+                rgb = img.convert("RGB"); draw, (w, h) = pil_draw.Draw(rgb), rgb.size
+                for dets, color in ((rf.detections, (0, 255, 0)), (gf.detections, (255, 0, 0))):
+                    for d in dets:
+                        draw.rectangle([d.box[0] * w, d.box[1] * h, d.box[2] * w, d.box[3] * h], outline=color, width=2)
+                buf = io.BytesIO(); rgb.save(buf, format="PNG")
+        except Exception:
+            continue
+        _write_bytes_atomic(out_png, buf.getvalue())
         item["diff_image"] = str(out_png); rendered.append(str(out_png))
     return {"status": "skipped", "reason": "ffmpeg failed to extract frames", "rendered": []} if (not rendered and top_k_frames) else {"status": "rendered", "reason": None, "rendered": rendered}
 
