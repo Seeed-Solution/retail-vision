@@ -744,6 +744,15 @@ def _render_diff_images(
 ) -> dict[str, Any]:
     if render_dir is None:
         return {"status": "disabled", "reason": None, "rendered": []}
+    ref_map, got_map = {f.presentation_index: f for f in ref.frames}, {f.presentation_index: f for f in got.frames}
+    planned = [
+        (item, rf, got_map[item["got_presentation_index"]], render_dir / f"diff_ref{rf.presentation_index}_got{item['got_presentation_index']}.png")
+        for item in top_k_frames
+        if (rf := ref_map[item["ref_presentation_index"]]).media_pts_ns is not None
+    ]
+    if protected is not None:
+        for _, _, _, out_png in planned:
+            _guard_out_path(out_png, "diff_image", protected[0], protected[1])
     if video_path is None or not video_path.is_file():
         return {"status": "skipped", "reason": "missing --video file", "rendered": []}
     if shutil.which("ffmpeg") is None:
@@ -755,14 +764,9 @@ def _render_diff_images(
     if pair_by != "pts" or pts_origin != "absolute" or ref.pts_source != "media_pts" or got.pts_source != "media_pts":
         return {"status": "skipped", "reason": "original media_pts not verifiable in current mode", "rendered": []}
     render_dir.mkdir(parents=True, exist_ok=True)
-    ref_map, got_map, rendered = {f.presentation_index: f for f in ref.frames}, {f.presentation_index: f for f in got.frames}, []
-    for item in top_k_frames:
-        rf, gf = ref_map[item["ref_presentation_index"]], got_map[item["got_presentation_index"]]
-        if rf.media_pts_ns is None:
-            continue
-        out_png = render_dir / f"diff_ref{rf.presentation_index}_got{gf.presentation_index}.png"
-        if protected is not None:
-            _guard_out_path(out_png, "diff_image", protected[0], protected[1])
+    rendered: list[str] = []
+    for item, rf, gf, out_png in planned:
+        assert rf.media_pts_ns is not None
         if out_png.exists():
             out_png.unlink()
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]

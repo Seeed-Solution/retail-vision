@@ -103,18 +103,13 @@ def test_head_trim_diagnostic_switches_and_quality_gate_priority(tmp_path: pathl
     ])
     # Default absolute catches head trim
     r_abs = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--json-out", str(tmp_path / "abs.json"))
-    assert r_abs.returncode == 1
-    assert json.loads((tmp_path / "abs.json").read_text(encoding="utf-8"))["alignment"]["frame_pair_rate"] == pytest.approx(0.5)
-
+    assert r_abs.returncode == 1 and json.loads((tmp_path / "abs.json").read_text(encoding="utf-8"))["alignment"]["frame_pair_rate"] == pytest.approx(0.5)
     # Diagnostic first + --diagnostic-exit-zero passes ONLY when no quality gate fails
     r_ok = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--json-out", str(tmp_path / "dok.json"))
     assert r_ok.returncode == 0
     dok = json.loads((tmp_path / "dok.json").read_text(encoding="utf-8"))
     assert dok["strict_verified"] is False and dok["alignment_pass"] is False
-
-    # Explicit quality gate failure MUST NEVER be masked by --diagnostic-exit-zero
-    r_qf = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--gate-iou-p10", "0.95")
-    assert r_qf.returncode == 1
+    assert _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(got_p), "--pts-origin", "first", "--diagnostic-exit-zero", "--gate-iou-p10", "0.95").returncode == 1
 
 
 def test_optimal_dp_tiebreak_duplicates_and_size_boundary():
@@ -170,24 +165,16 @@ def test_cross_class_zero_null_gate_count_percentiles_topk_and_ffmpeg_cmd(tmp_pa
     assert rep["diff_render"]["status"] == "skipped" and "# VB Offline Parity Report" in out_md.read_text(encoding="utf-8")
 
     # Bug 4 & N3: Verify -copyts before -i, -ss after -i, timeout=30, and stale PNG unlinked
-    vid = tmp_path / "v.mp4"
-    vid.write_bytes(b"fake")
-    rd_dir = tmp_path / "rd"
-    rd_dir.mkdir()
-    stale = rd_dir / "diff_ref0_got0.png"
-    stale.write_bytes(b"stale")
+    vid = tmp_path / "v.mp4"; vid.write_bytes(b"fake")
+    rd_dir = tmp_path / "rd"; rd_dir.mkdir(); stale = rd_dir / "diff_ref0_got0.png"; stale.write_bytes(b"stale")
     captured: list[tuple[list[str], int | None, bool]] = []
     monkeypatch.setattr(par.shutil, "which", lambda name: "/usr/bin/ffmpeg")
     monkeypatch.setattr(par.importlib, "import_module", lambda name: object())
-    def _fake_run(cmd, **kw):
-        captured.append((cmd, kw.get("timeout"), stale.exists()))
-        return subprocess.CompletedProcess(cmd, 1, "", "")
-    monkeypatch.setattr(par.subprocess, "run", _fake_run)
+    monkeypatch.setattr(par.subprocess, "run", lambda cmd, **kw: (captured.append((cmd, kw.get("timeout"), stale.exists())), subprocess.CompletedProcess(cmd, 1, "", ""))[1])
     st = par.load_offline_stream(r0, "ref")
     par._render_diff_images(video_path=vid, render_dir=rd_dir, top_k_frames=[{"ref_presentation_index": 0, "got_presentation_index": 0}], ref=st, got=st, pair_by="pts", pts_origin="absolute")
     assert captured and captured[0][1] == 30 and captured[0][2] is False
-    cmd0 = captured[0][0]
-    assert cmd0.index("-copyts") < cmd0.index("-i") < cmd0.index("-ss")
+    cmd0 = captured[0][0]; assert cmd0.index("-copyts") < cmd0.index("-i") < cmd0.index("-ss")
 
 
 def test_structural_validation_multistream_epoch_nan_nullpts_and_pair_by_index(tmp_path: pathlib.Path):
@@ -279,7 +266,7 @@ def test_gt_coco_map_core_invariants_and_codex_r4_edge_cases():
 
 
 def test_gt_coco_pts_keyed_identity_category_and_class_map_conflicts(tmp_path: pathlib.Path):
-    # Bug 3: PTS-keyed COCO GT with (media_pts_ns, duplicate_rank) + default identity category_id mapping!
+    # Bug 3: PTS-keyed COCO GT with (media_pts_ns, duplicate_rank) + default identity category_id mapping
     coco_p = tmp_path / "coco_pts.json"
     coco_p.write_text(json.dumps({
         "images": [{"id": 10, "width": 1000, "height": 500}, {"id": 11, "width": 1000, "height": 500}],
@@ -289,49 +276,26 @@ def test_gt_coco_pts_keyed_identity_category_and_class_map_conflicts(tmp_path: p
             {"id": 2, "image_id": 11, "category_id": 7, "bbox": [500, 50, 200, 200], "iscrowd": 0},
         ],
     }), encoding="utf-8")
-    # Frame map uses (media_pts_ns, duplicate_rank) and omits category_map -> identity category_id=7!
     fmap_pts = tmp_path / "fmap_pts.json"
-    fmap_pts.write_text(json.dumps({
-        "frames": {
-            "10": {"media_pts_ns": 1_000_000_000, "duplicate_rank": 0},
-            "11": {"media_pts_ns": 1_000_000_000, "duplicate_rank": 1},
-        }
-    }), encoding="utf-8")
-
-    # Stream with duplicate PTS 1_000_000_000 (rank 0 and rank 1) and class_id=7
+    fmap_pts.write_text(json.dumps({"frames": {"10": {"media_pts_ns": 1_000_000_000, "duplicate_rank": 0}, "11": {"media_pts_ns": 1_000_000_000, "duplicate_rank": 1}}}), encoding="utf-8")
     ref_p = _make_offline(tmp_path / "ref_dup.jsonl", [
         {"presentation_index": 0, "media_pts_ns": 1_000_000_000, "detections": [_det([0.1, 0.1, 0.3, 0.5], 0.95, class_id=7)]},
         {"presentation_index": 1, "media_pts_ns": 1_000_000_000, "detections": [_det([0.5, 0.1, 0.7, 0.5], 0.95, class_id=7)]},
     ], src_w=1000, src_h=500)
     rep_j = tmp_path / "pts_gt_rep.json"
-    r_ok = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(ref_p), "--duplicate-pts", "rank",
-                "--gt", str(coco_p), "--gt-frame-map", str(fmap_pts), "--json-out", str(rep_j))
+    r_ok = _run(PAR_SCRIPT, "--ref", str(ref_p), "--got", str(ref_p), "--duplicate-pts", "rank", "--gt", str(coco_p), "--gt-frame-map", str(fmap_pts), "--json-out", str(rep_j))
     assert r_ok.returncode == 0, r_ok.stderr
     rep = json.loads(rep_j.read_text(encoding="utf-8"))
-    assert rep["gt_metrics"]["key_mode"] == "pts"
-    assert rep["gt_metrics"]["ref"]["map50"] == pytest.approx(1.0)
-    assert rep["gt_metrics"]["delta_map50_95"] == pytest.approx(0.0)
-
-    # --gt-class-map maps category 7 -> class 0; conflicting inline category_map -> exit 2
-    cmap_p = tmp_path / "cmap.json"
-    cmap_p.write_text(json.dumps({"7": 0}), encoding="utf-8")
+    assert rep["gt_metrics"]["key_mode"] == "pts" and rep["gt_metrics"]["ref"]["map50"] == pytest.approx(1.0) and rep["gt_metrics"]["delta_map50_95"] == pytest.approx(0.0)
+    cmap_p = tmp_path / "cmap.json"; cmap_p.write_text(json.dumps({"7": 0}), encoding="utf-8")
     ref_c0 = _make_offline(tmp_path / "ref_c0.jsonl", [
         {"presentation_index": 0, "media_pts_ns": 1_000_000_000, "detections": [_det([0.1, 0.1, 0.3, 0.5], 0.95, class_id=0)]},
         {"presentation_index": 1, "media_pts_ns": 1_000_000_000, "detections": [_det([0.5, 0.1, 0.7, 0.5], 0.95, class_id=0)]},
     ], src_w=1000, src_h=500)
-    assert _run(PAR_SCRIPT, "--ref", str(ref_c0), "--got", str(ref_c0), "--duplicate-pts", "rank",
-                "--gt", str(coco_p), "--gt-frame-map", str(fmap_pts), "--gt-class-map", str(cmap_p)).returncode == 0
-
-    fmap_conflict = tmp_path / "fmap_conf.json"
-    fmap_conflict.write_text(json.dumps({"frames": {"10": 0, "11": 1}, "category_map": {"7": 2}}), encoding="utf-8")
-    assert _run(PAR_SCRIPT, "--ref", str(ref_c0), "--got", str(ref_c0), "--duplicate-pts", "rank",
-                "--gt", str(coco_p), "--gt-frame-map", str(fmap_conflict), "--gt-class-map", str(cmap_p)).returncode == 2
-
-    # Mixed key modes in GT JSONL -> exit 2
-    mixed_gt = _write_jsonl(tmp_path / "mixed_gt.jsonl", [
-        {"presentation_index": 0, "annotations": []},
-        {"media_pts_ns": 1_000_000_000, "annotations": []},
-    ])
+    assert _run(PAR_SCRIPT, "--ref", str(ref_c0), "--got", str(ref_c0), "--duplicate-pts", "rank", "--gt", str(coco_p), "--gt-frame-map", str(fmap_pts), "--gt-class-map", str(cmap_p)).returncode == 0
+    fmap_conflict = tmp_path / "fmap_conf.json"; fmap_conflict.write_text(json.dumps({"frames": {"10": 0, "11": 1}, "category_map": {"7": 2}}), encoding="utf-8")
+    assert _run(PAR_SCRIPT, "--ref", str(ref_c0), "--got", str(ref_c0), "--duplicate-pts", "rank", "--gt", str(coco_p), "--gt-frame-map", str(fmap_conflict), "--gt-class-map", str(cmap_p)).returncode == 2
+    mixed_gt = _write_jsonl(tmp_path / "mixed_gt.jsonl", [{"presentation_index": 0, "annotations": []}, {"media_pts_ns": 1_000_000_000, "annotations": []}])
     assert _run(PAR_SCRIPT, "--ref", str(ref_c0), "--got", str(ref_c0), "--duplicate-pts", "rank", "--gt", str(mixed_gt)).returncode == 2
 
 
@@ -436,14 +400,41 @@ def test_r2_alias_key_conflicts_and_output_collision_guards(tmp_path: pathlib.Pa
     assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--gt", str(gt_both)).returncode == 2
 
     # R2-M2: output vs input (same path, symlink, hardlink) and json-out == md-out -> exit 2, input preserved
-    t_p = tmp_path / "t.jsonl"
-    orig_bytes = s_p.read_bytes()
-    t_p.write_bytes(orig_bytes)
+    t_p = tmp_path / "t.jsonl"; orig_bytes = s_p.read_bytes(); t_p.write_bytes(orig_bytes)
     sym_p = tmp_path / "t_sym.jsonl"; sym_p.symlink_to(t_p)
     hard_p = tmp_path / "t_hard.jsonl"; os.link(t_p, hard_p)
     for out_cand in (t_p, sym_p, hard_p):
-        assert _run(PAR_SCRIPT, "--ref", str(t_p), "--got", str(s_p), "--json-out", str(out_cand)).returncode == 2
-        assert t_p.read_bytes() == orig_bytes
+        assert _run(PAR_SCRIPT, "--ref", str(t_p), "--got", str(s_p), "--json-out", str(out_cand)).returncode == 2 and t_p.read_bytes() == orig_bytes
     both_out = tmp_path / "same_rep.out"
-    assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--json-out", str(both_out), "--md-out", str(both_out)).returncode == 2
-    assert not both_out.exists()
+    assert _run(PAR_SCRIPT, "--ref", str(s_p), "--got", str(s_p), "--json-out", str(both_out), "--md-out", str(both_out)).returncode == 2 and not both_out.exists()
+
+
+def test_r3_render_diff_batch_preflight_before_side_effects_and_skips(tmp_path: pathlib.Path, monkeypatch):
+    # Frame 0 has unmatched=2 (first in top-k); Frame 1 has unmatched=1 (second in top-k)
+    ref_p = _make_offline(tmp_path / "r.jsonl", [
+        {"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.2, 0.2]), _det([0.3, 0.3, 0.4, 0.4])]},
+        {"presentation_index": 1, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.2, 0.2])]},
+    ])
+    got_p = _make_offline(tmp_path / "g.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 40_000_000}])
+    orig_ref = ref_p.read_bytes(); vid = tmp_path / "v.mp4"; vid.write_bytes(b"vid")
+    rd = tmp_path / "rd"; rd.mkdir(); png0, png1 = rd / "diff_ref0_got0.png", rd / "diff_ref1_got1.png"
+    png1.symlink_to(ref_p); rep_j, rep_m = tmp_path / "rep.json", tmp_path / "rep.md"
+    calls: list[list[str]] = []
+    monkeypatch.setattr(par.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(par.importlib, "import_module", lambda _: object())
+    monkeypatch.setattr(par.subprocess, "run", lambda cmd, **kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
+    base_args = ["--ref", str(ref_p), "--got", str(got_p), "--video", str(vid), "--render-diff-dir", str(rd), "--json-out", str(rep_j), "--md-out", str(rep_m)]
+    # (a1) 2nd PNG collides when 1st PNG does not exist -> exit 2, 1st PNG uncreated, no reports, ffmpeg never called
+    assert par.main(base_args) == 2 and not png0.exists() and not rep_j.exists() and not rep_m.exists() and not calls and ref_p.read_bytes() == orig_ref
+    # (a2) 2nd PNG collides when 1st PNG has pre-existing bytes -> exit 2, 1st PNG preserved, ffmpeg never called
+    png0.write_bytes(b"old")
+    assert par.main(base_args) == 2 and png0.read_bytes() == b"old" and not rep_j.exists() and not calls
+    # (a3) non-existent render_dir with planned 2nd PNG colliding with --json-out -> exit 2 & dir NOT created
+    new_rd = tmp_path / "new_rd"
+    assert par.main(["--ref", str(ref_p), "--got", str(got_p), "--video", str(vid), "--render-diff-dir", str(new_rd), "--json-out", str(new_rd / "diff_ref1_got1.png")]) == 2 and not new_rd.exists()
+    # (b) missing PIL with colliding 2nd PNG -> exit 2 (NOT skipped 0)
+    monkeypatch.setattr(par.importlib, "import_module", lambda _: (_ for _ in ()).throw(ImportError("no PIL")))
+    assert par.main(base_args) == 2 and not rep_j.exists()
+    # (c) missing PIL without collision -> skipped 0
+    png1.unlink()
+    assert par.main(base_args) == 0 and json.loads(rep_j.read_text(encoding="utf-8"))["diff_render"]["status"] == "skipped" and not calls
