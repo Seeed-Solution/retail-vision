@@ -473,7 +473,7 @@ void test_hailo_letterbox_and_e2e(const std::string& m_aud) {
     hcfg(g_tmp + "/hcol.json", hb, g_tmp + "/hcol_4096x2.mp4");
     CHECK(run_subproc({g_bin, "--offline-export", g_tmp + "/hcol.jsonl", "--config", g_tmp + "/hcol.json"}) == 1 && (!exists(g_tmp + "/hcol.jsonl") || read_file(g_tmp + "/hcol.jsonl").find("decoded_complete") == std::string::npos));
 #else
-    std::printf("offline[8]: hailo fake-HEF CLI E2E skipped (real HailoRT build; VB_TEST_HAILO_STUB not set)\n");
+    std::printf("offline[8]: hailo fake-HEF CLI E2E omitted (real HailoRT build; VB_TEST_HAILO_STUB not set)\n");
 #endif
 }
 #endif
@@ -500,7 +500,7 @@ void test_hw_demux_and_backends() {
     test_hailo_letterbox_and_e2e(m_aud);
     std::printf("offline[8]: HW demux/parse, B1 5/5 short B-frame, Hailo 6-dim pixel letterbox & E2E OK\n");
 #else
-    std::printf("offline[8]: HW demux/parse & B1 5/5 short B-frame OK (hailo E2E skipped: VB_TEST_HAS_HAILO not enabled)\n");
+    std::printf("offline[8]: HW demux/parse & B1 5/5 short B-frame OK (hailo E2E omitted: VB_TEST_HAS_HAILO not enabled)\n");
 #endif
 }
 #else
@@ -529,7 +529,7 @@ void test_no_gst_guards() {
     CHECK(rc == 2); std::printf("offline[8]: VB_WITH_GST=OFF guard checks (hailo absent -> rc=2) OK\n");
 #endif
 #else
-    std::printf("offline[8]: VB_WITH_GST=OFF direct hailo factory OK (fake-HEF CLI skipped on real HailoRT)\n");
+    std::printf("offline[8]: VB_WITH_GST=OFF direct hailo factory OK (fake-HEF CLI omitted on real HailoRT)\n");
 #endif
 }
 #endif
