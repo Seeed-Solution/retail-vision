@@ -404,13 +404,23 @@ void run_hw_demux_probe(const std::string& path, bool& linked, std::string& fata
     { std::lock_guard<std::mutex> lk(st->pad_mu); linked = st->video_linked; fatal = st->fatal_err; }
     GstElement* dummy = nullptr; vb::close_pad_state(st, pipe, dummy, fd);
 }
+bool gst_has_elem(const char* name) {
+    gst_init(nullptr, nullptr);
+    GstElementFactory* f = gst_element_factory_find(name);
+    if (!f) return false;
+    gst_object_unref(f);
+    return true;
+}
 void test_hw_demux_no_aac_fork() {
     const std::string m_h264 = g_tmp + "/hw_h264.mp4";
     CHECK(std::system(("ffmpeg -y -f lavfi -i testsrc2=duration=0.4:size=160x120:rate=15 -f lavfi -i sine=frequency=440:duration=0.4 -c:v libx264 -bf 2 -pix_fmt yuv420p -c:a aac " + m_h264 + " -loglevel error").c_str()) == 0);
     pid_t p = ::fork(); CHECK(p >= 0);
     if (p == 0) {
         ::setenv("GST_PLUGIN_FEATURE_RANK", "avdec_aac:NONE,avdec_aac_fixed:NONE,avdec_aac_latm:NONE,faad:NONE,fdkaacdec:NONE", 1);
-        bool ln = false; std::string fe; run_hw_demux_probe(m_h264, ln, fe); CHECK(ln && fe.empty()); _exit(0);
+        bool ln = false; std::string fe; run_hw_demux_probe(m_h264, ln, fe);
+        if (gst_has_elem("h264parse")) CHECK(ln && fe.empty());
+        else CHECK(!ln && fe == "GStreamer element unavailable: h264parse");
+        _exit(0);
     }
     int ws = 0; while (::waitpid(p, &ws, 0) < 0 && errno == EINTR) {} CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
 }
@@ -484,7 +494,9 @@ void test_hw_demux_and_backends() {
     gen("ffmpeg -y -f lavfi -i testsrc2=duration=0.3:size=128x96:rate=10 -c:v libvpx-vp9 -pix_fmt yuv420p " + m_vp9 + " -loglevel error");
     gen("ffmpeg -y -f lavfi -i sine=frequency=440:duration=0.3 -c:a aac " + m_aud + " -loglevel error");
     bool ln = false; std::string fe;
-    run_hw_demux_probe(m_h265, ln, fe); CHECK(ln && fe.empty());
+    run_hw_demux_probe(m_h265, ln, fe);
+    if (gst_has_elem("h265parse")) CHECK(ln && fe.empty());
+    else CHECK(!ln && fe == "GStreamer element unavailable: h265parse");
     run_hw_demux_probe(m_aud, ln, fe); CHECK(!ln && !fe.empty());
     run_hw_demux_probe(m_vp9, ln, fe); CHECK(!ln && fe.find("unsupported video codec") != std::string::npos);
     const std::pair<const char*, const char*> b1_cases[5] = {{"def", ""}, {"bf0", "-bf 0"}, {"bf2", "-bf 2"}, {"bf3", "-bf 3"}, {"bf3_fs", "-bf 3 -movflags +faststart"}};
