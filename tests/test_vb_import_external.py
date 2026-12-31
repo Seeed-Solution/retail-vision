@@ -12,23 +12,62 @@ def _write_jsonl(path: pathlib.Path, rows: list[dict[str, Any]]) -> pathlib.Path
     path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"); return path
 
 
+def _write_json(path: pathlib.Path, obj: Any) -> pathlib.Path:
+    path.write_text(json.dumps(obj), encoding="utf-8"); return path
+
+
 def _run_imp(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, IMP_SCRIPT, *args], text=True, capture_output=True)
 
 
 def test_four_frozen_formats_with_manifest_and_class_map(tmp_path: pathlib.Path):
-    manifest = _write_jsonl(tmp_path / "m.jsonl", [{"stream_id": "camA", "stream_epoch": 1, "presentation_index": 0, "media_pts_ns": 1_000_000_000, "src_w": 1000, "src_h": 500}, {"stream_id": "camA", "stream_epoch": 1, "presentation_index": 1, "media_pts_ns": 1_040_000_000, "src_w": 1000, "src_h": 500}])
-    ext_in = _write_jsonl(tmp_path / "ext.jsonl", [{"schema": "vb.external-meta/1", "stream_id": "camA", "stream_epoch": 1, "coord_space": "source_px"}, {"schema": "vb.external-det/1", "presentation_index": 0, "pts_s": 1.0, "detections": [{"class_name": "person", "score": 0.9, "bbox": [100, 50, 300, 250]}, {"class_name": "other", "score": 0.4, "bbox": [10, 10, 20, 20]}]}, {"schema": "vb.external-det/1", "presentation_index": 1, "pts_ms": 1040.0, "detections": []}])
-    ult_in = _write_jsonl(tmp_path / "ult.jsonl", [{"frame_index": 0, "objects": [{"class": 0, "name": "person", "confidence": 0.9, "box": {"x1": 100, "y1": 50, "x2": 300, "y2": 250}, "keypoints": {"x": [200], "y": [150], "visible": [0.95]}}]}, {"frame_index": 1, "objects": []}])
-    ds_in = _write_jsonl(tmp_path / "ds.jsonl", [{"frame_num": 0, "buf_pts": 1_000_000_000, "objects": [{"class_id": 0, "confidence": 0.9, "rect_params": {"left": 100, "top": 50, "width": 200, "height": 200}}]}, {"frame_num": 1, "buf_pts": 1_040_000_000, "objects": []}])
-    trt_in = _write_jsonl(tmp_path / "trt.jsonl", [{"frame_idx": 0, "pts_ns": 1_000_000_000, "boxes_xyxy": [[100, 50, 300, 250]], "scores": [0.9], "class_ids": [0], "keypoints": [[[200, 150, 0.95]]]}, {"frame_idx": 1, "pts_ns": 1_040_000_000, "boxes_xyxy": [], "scores": [], "class_ids": []}])
-    for fmt, src, extra in (("external", ext_in, ["--class-map", json.dumps({"person": 0}), "--drop-unmapped-classes"]), ("ultralytics", ult_in, ["--stream-id", "camA", "--stream-epoch", "1"]), ("deepstream", ds_in, ["--stream-id", "camA", "--stream-epoch", "1"]), ("tensorrt", trt_in, ["--stream-id", "camA", "--stream-epoch", "1"])):
+    manifest = _write_jsonl(tmp_path / "m.jsonl", [
+        {"stream_id": "camA", "stream_epoch": 1, "presentation_index": 0, "media_pts_ns": 1_000_000_000, "src_w": 1000, "src_h": 500},
+        {"stream_id": "camA", "stream_epoch": 1, "presentation_index": 1, "media_pts_ns": 1_040_000_000, "src_w": 1000, "src_h": 500},
+    ])
+    ext_in = _write_jsonl(tmp_path / "ext.jsonl", [
+        {"schema": "vb.external-meta/1", "stream_id": "camA", "stream_epoch": 1, "coord_space": "source_px"},
+        {"schema": "vb.external-det/1", "presentation_index": 0, "pts_s": 1.0, "detections": [
+            {"class_name": "person", "score": 0.9, "bbox": [100, 50, 300, 250]},
+            {"class_name": "other", "score": 0.4, "bbox": [10, 10, 20, 20]},
+        ]},
+        {"schema": "vb.external-det/1", "presentation_index": 1, "pts_ms": 1040.0, "detections": []},
+    ])
+    ult_in = _write_jsonl(tmp_path / "ult.jsonl", [
+        {"frame_index": 0, "objects": [{
+            "class": 0, "name": "person", "confidence": 0.9,
+            "box": {"x1": 100, "y1": 50, "x2": 300, "y2": 250},
+            "keypoints": {"x": [200], "y": [150], "visible": [0.95]},
+        }]},
+        {"frame_index": 1, "objects": []},
+    ])
+    ds_in = _write_jsonl(tmp_path / "ds.jsonl", [
+        {"frame_num": 0, "buf_pts": 1_000_000_000, "objects": [
+            {"class_id": 0, "confidence": 0.9, "rect_params": {"left": 100, "top": 50, "width": 200, "height": 200}},
+        ]},
+        {"frame_num": 1, "buf_pts": 1_040_000_000, "objects": []},
+    ])
+    trt_in = _write_jsonl(tmp_path / "trt.jsonl", [
+        {"frame_idx": 0, "pts_ns": 1_000_000_000, "boxes_xyxy": [[100, 50, 300, 250]],
+         "scores": [0.9], "class_ids": [0], "keypoints": [[[200, 150, 0.95]]]},
+        {"frame_idx": 1, "pts_ns": 1_040_000_000, "boxes_xyxy": [], "scores": [], "class_ids": []},
+    ])
+    cases = [
+        ("external", ext_in, ["--class-map", json.dumps({"person": 0}), "--drop-unmapped-classes"]),
+        ("ultralytics", ult_in, ["--stream-id", "camA", "--stream-epoch", "1"]),
+        ("deepstream", ds_in, ["--stream-id", "camA", "--stream-epoch", "1"]),
+        ("tensorrt", trt_in, ["--stream-id", "camA", "--stream-epoch", "1"]),
+    ]
+    for fmt, src, extra in cases:
         out_p = tmp_path / f"{fmt}_out.jsonl"
         res = _run_imp("--format", fmt, "--in", str(src), "--out", str(out_p), "--frame-manifest", str(manifest), *extra)
         assert res.returncode == 0, f"{fmt}: {res.stderr}"
         recs = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines()]
-        assert recs[-1]["schema"] == "vb.offline-eof/1" and recs[-1]["frame_completeness"] == "manifest_verified" and recs[-1]["preprocess"]["pts_source"] == "media_pts" and recs[0]["media_pts_ns"] == 1_000_000_000 and recs[0]["detections"][0]["box"] == [0.1, 0.1, 0.3, 0.5]
-    assert _run_imp("--format", "ultralytics", "--in", str(ds_in), "--out", str(tmp_path / "x.jsonl"), "--src-w", "1000", "--src-h", "500").returncode == 2
+        assert recs[-1]["schema"] == "vb.offline-eof/1" and recs[-1]["frame_completeness"] == "manifest_verified"
+        assert recs[-1]["preprocess"]["pts_source"] == "media_pts" and recs[0]["media_pts_ns"] == 1_000_000_000
+        assert recs[0]["detections"][0]["box"] == [0.1, 0.1, 0.3, 0.5]
+    assert _run_imp("--format", "ultralytics", "--in", str(ds_in), "--out", str(tmp_path / "x.jsonl"),
+                    "--src-w", "1000", "--src-h", "500").returncode == 2
 
 
 def test_ultralytics_in_dir_numeric_sort_and_all_empty_manifest(tmp_path: pathlib.Path):
@@ -89,29 +128,17 @@ def test_missing_middle_frame_manifest_conflicts_and_no_source_declared_complete
                         "--frame-manifest", str(manifest), "--stream-id", sid, "--omit-empty-frames").returncode == 2
 
     # Without manifest: NEVER emit source_declared_complete even when meta.total_frames matches!
-    contig = _write_jsonl(tmp_path / "c.jsonl", [
-        {"frame_idx": 0, "boxes_xyxy": [], "scores": [], "class_ids": []},
-        {"frame_idx": 1, "boxes_xyxy": [], "scores": [], "class_ids": []},
-    ])
-    meta_tf = tmp_path / "meta_tf.json"
-    meta_tf.write_text(json.dumps({"schema": "vb.external-meta/1", "total_frames": 2}), encoding="utf-8")
+    contig = _write_jsonl(tmp_path / "c.jsonl", [{"frame_idx": 0, "boxes_xyxy": [], "scores": [], "class_ids": []}, {"frame_idx": 1, "boxes_xyxy": [], "scores": [], "class_ids": []}])
+    meta_tf = _write_json(tmp_path / "meta_tf.json", {"schema": "vb.external-meta/1", "total_frames": 2})
     out_nom = tmp_path / "nom.jsonl"
-    assert _run_imp("--format", "tensorrt", "--in", str(contig), "--out", str(out_nom),
-                    "--meta", str(meta_tf), "--src-w", "100", "--src-h", "100").returncode == 0
+    assert _run_imp("--format", "tensorrt", "--in", str(contig), "--out", str(out_nom), "--meta", str(meta_tf), "--src-w", "100", "--src-h", "100").returncode == 0
     nrecs = [json.loads(ln) for ln in out_nom.read_text(encoding="utf-8").splitlines()]
-    assert nrecs[-1]["frame_completeness"] == "unverified_coverage"
-    assert nrecs[0]["media_pts_ns"] is None
-    assert nrecs[0]["preprocess"]["pts_source"] == "none"
-
-    # Mismatched meta.total_frames still rejected (exit 2)
-    meta_bad_tf = tmp_path / "meta_bad_tf.json"
-    meta_bad_tf.write_text(json.dumps({"schema": "vb.external-meta/1", "total_frames": 5}), encoding="utf-8")
-    assert _run_imp("--format", "tensorrt", "--in", str(contig), "--out", str(tmp_path / "x.jsonl"),
-                    "--meta", str(meta_bad_tf), "--src-w", "100", "--src-h", "100").returncode == 2
+    assert nrecs[-1]["frame_completeness"] == "unverified_coverage" and nrecs[0]["media_pts_ns"] is None and nrecs[0]["preprocess"]["pts_source"] == "none"
+    meta_bad_tf = _write_json(tmp_path / "meta_bad_tf.json", {"schema": "vb.external-meta/1", "total_frames": 5})
+    assert _run_imp("--format", "tensorrt", "--in", str(contig), "--out", str(tmp_path / "x.jsonl"), "--meta", str(meta_bad_tf), "--src-w", "100", "--src-h", "100").returncode == 2
 
 
 def test_exact_decimal_to_ns_rounding_and_invalid_pts_rejected(tmp_path: pathlib.Path):
-    # Codex R4 #1: "0.0000000005" + "0"*50 + "1" MUST round to 1 ns (no prec=50 truncation)
     long_gt_half = "0.0000000005" + ("0" * 50) + "1"
     in_p = tmp_path / "dec.jsonl"
     in_p.write_text("\n".join([
@@ -122,75 +149,31 @@ def test_exact_decimal_to_ns_rounding_and_invalid_pts_rejected(tmp_path: pathlib
     ]) + "\n", encoding="utf-8")
     out_p = tmp_path / "dec_out.jsonl"
     assert _run_imp("--format", "external", "--in", str(in_p), "--out", str(out_p), "--src-w", "100", "--src-h", "100").returncode == 0
-    recs = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines()]
-    assert [r["media_pts_ns"] for r in recs[:-1]] == [0, 1, 2, 123456789123456790]
-
-    for bad_line in (
-        '{"frame_num":0,"buf_pts":18446744073709551615,"objects":[]}',
-        '{"frame_num":0,"buf_pts":-1,"objects":[]}',
-        '{"frame_num":0,"buf_pts":true,"objects":[]}',
-        '{"frame_num":0,"buf_pts":NaN,"objects":[]}',
-    ):
-        bp = tmp_path / "bad.jsonl"
-        bp.write_text(bad_line + "\n", encoding="utf-8")
-        assert _run_imp("--format", "deepstream", "--in", str(bp), "--out", str(tmp_path / "o.jsonl"),
-                        "--src-w", "100", "--src-h", "100").returncode == 2
+    assert [json.loads(ln)["media_pts_ns"] for ln in out_p.read_text(encoding="utf-8").splitlines()[:-1]] == [0, 1, 2, 123456789123456790]
+    for bad_line in ('{"frame_num":0,"buf_pts":18446744073709551615,"objects":[]}', '{"frame_num":0,"buf_pts":-1,"objects":[]}', '{"frame_num":0,"buf_pts":true,"objects":[]}', '{"frame_num":0,"buf_pts":NaN,"objects":[]}'):
+        bp = tmp_path / "bad.jsonl"; bp.write_text(bad_line + "\n", encoding="utf-8")
+        assert _run_imp("--format", "deepstream", "--in", str(bp), "--out", str(tmp_path / "o.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
 
 
 def test_model_canvas_px_nonsquare_hw_keypoints_and_cli_meta_conflicts(tmp_path: pathlib.Path):
-    # Non-square model_hw = [H=384, W=640] on 1280x720, align=center -> scale=0.5, pad_x=0, pad_y=12
     trt_in = _write_jsonl(tmp_path / "canvas.jsonl", [{
-        "frame_idx": 0, "pts_ns": 0,
-        "boxes_xyxy": [[10, 0, 50, 10], [64, 48, 320, 192]],
-        "scores": [0.95, 0.85], "class_ids": [0, 1],
-        "keypoints": [[[20, 5, 0.99]], [[192, 120, 0.88]]],
+        "frame_idx": 0, "pts_ns": 0, "boxes_xyxy": [[10, 0, 50, 10], [64, 48, 320, 192]],
+        "scores": [0.95, 0.85], "class_ids": [0, 1], "keypoints": [[[20, 5, 0.99]], [[192, 120, 0.88]]],
     }])
     out_p = tmp_path / "canvas_out.jsonl"
-    res = _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(out_p),
-                   "--src-w", "1280", "--src-h", "720", "--coord-space", "model_canvas_px",
-                   "--model-hw", "384,640", "--align", "center")
+    res = _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(out_p), "--src-w", "1280", "--src-h", "720", "--coord-space", "model_canvas_px", "--model-hw", "384,640", "--align", "center")
     assert res.returncode == 0, res.stderr
     recs = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines()]
-    assert recs[-1]["degenerate_boxes_dropped"] == 1
     det = recs[0]["detections"][0]
-    assert det["class_id"] == 1 and det["box"] == [0.1, 0.1, 0.5, 0.5] and det["keypoints"] == [[0.3, 0.3, 0.88]]
-
-    # Explicit model_h/model_w in meta works
-    meta_ok = tmp_path / "meta_ok.json"
-    meta_ok.write_text(json.dumps({
-        "schema": "vb.external-meta/1", "coord_space": "model_canvas_px",
-        "model_h": 384, "model_w": 640, "align": "center",
-    }), encoding="utf-8")
-    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "ok2.jsonl"),
-                    "--meta", str(meta_ok), "--src-w", "1280", "--src-h", "720").returncode == 0
-
-    # CLI vs meta conflicts MUST reject with exit 2 (Bug 2)
-    meta_full = tmp_path / "meta_full.json"
-    meta_full.write_text(json.dumps({
-        "schema": "vb.external-meta/1", "coord_space": "model_canvas_px",
-        "model_hw": [384, 640], "align": "center", "scale": 0.5, "pad_x": 0.0, "pad_y": 12.0,
-    }), encoding="utf-8")
-    conflict_cases = [
-        ["--coord-space", "source_px"],
-        ["--model-hw", "640,384"],
-        ["--align", "top_left"],
-        ["--scale", "0.25", "--pad-x", "0", "--pad-y", "12"],
-        ["--scale", "0.5", "--pad-x", "5", "--pad-y", "12"],
-        ["--scale", "0.5", "--pad-x", "0", "--pad-y", "99"],
-    ]
-    for cli_flags in conflict_cases:
-        assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "cf.jsonl"),
-                        "--meta", str(meta_full), "--src-w", "1280", "--src-h", "720", *cli_flags).returncode == 2
-
-    # Missing geometry, contradictory dual geometry, scale <= 0, internal meta model_hw vs model_w/h conflict
-    for flags in (
-        ["--coord-space", "model_canvas_px", "--model-hw", "384,640"],
-        ["--coord-space", "model_canvas_px", "--model-hw", "384,640", "--align", "center", "--scale", "0.5", "--pad-x", "0", "--pad-y", "99"],
-        ["--coord-space", "model_canvas_px", "--scale", "0", "--pad-x", "0", "--pad-y", "0"],
-    ):
+    assert recs[-1]["degenerate_boxes_dropped"] == 1 and det["class_id"] == 1 and det["box"] == [0.1, 0.1, 0.5, 0.5] and det["keypoints"] == [[0.3, 0.3, 0.88]]
+    meta_ok = _write_json(tmp_path / "meta_ok.json", {"schema": "vb.external-meta/1", "coord_space": "model_canvas_px", "model_h": 384, "model_w": 640, "align": "center"})
+    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "ok2.jsonl"), "--meta", str(meta_ok), "--src-w", "1280", "--src-h", "720").returncode == 0
+    meta_full = _write_json(tmp_path / "meta_full.json", {"schema": "vb.external-meta/1", "coord_space": "model_canvas_px", "model_hw": [384, 640], "align": "center", "scale": 0.5, "pad_x": 0.0, "pad_y": 12.0})
+    for cli_flags in (["--coord-space", "source_px"], ["--model-hw", "640,384"], ["--align", "top_left"], ["--scale", "0.25", "--pad-x", "0", "--pad-y", "12"], ["--scale", "0.5", "--pad-x", "5", "--pad-y", "12"], ["--scale", "0.5", "--pad-x", "0", "--pad-y", "99"]):
+        assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "cf.jsonl"), "--meta", str(meta_full), "--src-w", "1280", "--src-h", "720", *cli_flags).returncode == 2
+    for flags in (["--coord-space", "model_canvas_px", "--model-hw", "384,640"], ["--coord-space", "model_canvas_px", "--model-hw", "384,640", "--align", "center", "--scale", "0.5", "--pad-x", "0", "--pad-y", "99"], ["--coord-space", "model_canvas_px", "--scale", "0", "--pad-x", "0", "--pad-y", "0"]):
         assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m.jsonl"), "--src-w", "1280", "--src-h", "720", *flags).returncode == 2
-    bad_meta = tmp_path / "bad_meta.json"
-    bad_meta.write_text(json.dumps({"model_hw": [384, 640], "model_h": 640, "model_w": 384, "coord_space": "model_canvas_px", "align": "center"}), encoding="utf-8")
+    bad_meta = _write_json(tmp_path / "bad_meta.json", {"model_hw": [384, 640], "model_h": 640, "model_w": 384, "coord_space": "model_canvas_px", "align": "center"})
     assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m4.jsonl"), "--meta", str(bad_meta), "--src-w", "1280", "--src-h", "720").returncode == 2
     assert (h := _run_imp("--help")).returncode == 0 and "[H, W]" in h.stdout
 
@@ -385,25 +368,33 @@ def test_native_offline_export_jsonl_with_eof_as_manifest(tmp_path: pathlib.Path
         {"frame_num": 0, "buf_pts": 80_000_000, "objects": [{"class_id": 0, "confidence": 0.9, "rect_params": {"left": 100, "top": 50, "width": 200, "height": 200}}]},
         {"frame_num": 1, "buf_pts": 120_000_000, "objects": []},
     ])
-    fr0 = {"schema": "vb.offline-frame/1", "stream_id": "cam1", "stream_epoch": 0, "presentation_index": 0, "media_pts_ns": 80_000_000, "src_w": 1000, "src_h": 500, "detections": []}
-    fr1 = {"schema": "vb.offline-frame/1", "stream_id": "cam1", "stream_epoch": 0, "presentation_index": 1, "media_pts_ns": 120_000_000, "src_w": 1000, "src_h": 500, "detections": []}
-    eof_base = {"schema": "vb.offline-eof/1", "stream_id": "cam1", "stream_epoch": 0, "eof_reason": "eof", "frame_completeness": "decoded_complete", "total_frames": 2, "preprocess": {"pts_source": "media_pts"}}
-    for comp in ("decoded_complete", "manifest_verified"):
-        m_ok = _write_jsonl(tmp_path / f"ok_{comp}.jsonl", [fr0, fr1, {**eof_base, "frame_completeness": comp}])
-        out_ok = tmp_path / f"out_{comp}.jsonl"
+    plain0 = {"stream_id": "cam1", "stream_epoch": 0, "presentation_index": 0, "media_pts_ns": 80_000_000, "src_w": 1000, "src_h": 500}
+    plain1 = {"stream_id": "cam1", "stream_epoch": 0, "presentation_index": 1, "media_pts_ns": 120_000_000, "src_w": 1000, "src_h": 500}
+    fr0 = {**plain0, "schema": "vb.offline-frame/1", "detections": []}
+    fr1 = {**plain1, "schema": "vb.offline-frame/1", "detections": []}
+    eof_noprep = {"schema": "vb.offline-eof/1", "stream_id": "cam1", "stream_epoch": 0, "eof_reason": "eof", "frame_completeness": "decoded_complete", "total_frames": 2}
+    eof_base = {**eof_noprep, "preprocess": {"pts_source": "media_pts"}}
+    ok_cases = [
+        ("eof_dec", [fr0, fr1, eof_base]),
+        ("eof_man", [fr0, fr1, {**eof_base, "frame_completeness": "manifest_verified"}]),
+        ("fr_only_ps", [{**fr0, "preprocess": {"pts_source": "media_pts"}}, fr1, eof_noprep]),
+    ]
+    for tag, rows in ok_cases:
+        m_ok, out_ok = _write_jsonl(tmp_path / f"ok_{tag}.jsonl", rows), tmp_path / f"out_{tag}.jsonl"
         assert _run_imp("--format", "deepstream", "--in", str(ds_in), "--frame-manifest", str(m_ok), "--stream-id", "cam1", "--out", str(out_ok)).returncode == 0
         recs = [json.loads(ln) for ln in out_ok.read_text(encoding="utf-8").splitlines()]
         assert recs[-1]["frame_completeness"] == "manifest_verified" and recs[0]["detections"][0]["box"] == [0.1, 0.1, 0.3, 0.5]
     bad_manifests = [
-        [fr0, fr1, eof_base, fr1],  # trailing record after EOF
-        [fr0, fr1, eof_base, eof_base],  # duplicate EOF
-        [fr0, fr1, {**eof_base, "eof_reason": "cancelled"}],
-        [fr0, fr1, {**eof_base, "frame_completeness": "partial"}],
-        [fr0, fr1, {**eof_base, "total_frames": 3}],
-        [fr0, fr1, {**eof_base, "stream_id": "wrong"}],
-        [fr0, fr1, {**eof_base, "stream_epoch": 1}],
-        [fr0, fr1, {**eof_base, "preprocess": {"pts_source": "synthetic_generated"}}],
-        [{**fr0, "preprocess": {"pts_source": "synthetic_generated"}}, fr1, eof_base],
+        [fr0, fr1],  # M1: truncated native manifest missing trailing EOF
+        [plain0, fr1, eof_base],  # M1: mixed plain + native frame rows
+        [plain0, plain1, eof_base],  # M1: plain frame rows + trailing EOF
+        [fr0, fr1, eof_noprep],  # M2: native manifest missing preprocess everywhere
+        [fr0, fr1, {**eof_noprep, "preprocess": {}}],  # M2: empty preprocess dict
+        [{**fr0, "preprocess": {"pts_source": "media_pts"}}, fr1, {**eof_noprep, "preprocess": {"pts_source": "synthetic_generated"}}],  # M2 conflict
+        [fr0, fr1, eof_base, fr1], [fr0, fr1, eof_base, eof_base],
+        [fr0, fr1, {**eof_base, "eof_reason": "cancelled"}], [fr0, fr1, {**eof_base, "frame_completeness": "partial"}],
+        [fr0, fr1, {**eof_base, "total_frames": 3}], [fr0, fr1, {**eof_base, "stream_id": "wrong"}],
+        [fr0, fr1, {**eof_base, "stream_epoch": 1}], [{**fr0, "preprocess": {"pts_source": "synthetic_generated"}}, fr1, eof_base],
         [{**fr0, "schema": "vb.other/1"}, fr1, eof_base],
     ]
     for i, rows in enumerate(bad_manifests):

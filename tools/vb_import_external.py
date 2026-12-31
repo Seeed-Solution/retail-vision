@@ -615,19 +615,24 @@ def _parse_tensorrt(path: pathlib.Path) -> list[RawFrame]:
     return frames
 
 
-def _check_manifest_pts_source(obj: dict[str, Any], ctx: str) -> None:
-    if "preprocess" in obj:
-        prep = obj["preprocess"]
-        if not isinstance(prep, dict):
-            raise ImportValidationError(f"{ctx}.preprocess must be an object")
-        if "pts_source" in prep and prep["pts_source"] != "media_pts":
-            raise ImportValidationError(f"{ctx}.preprocess.pts_source must be 'media_pts', got {prep['pts_source']!r}")
+def _check_manifest_pts_source(obj: dict[str, Any], ctx: str) -> str | None:
+    if "preprocess" not in obj:
+        return None
+    prep = obj["preprocess"]
+    if not isinstance(prep, dict):
+        raise ImportValidationError(f"{ctx}.preprocess must be an object")
+    if "pts_source" not in prep:
+        return None
+    if prep["pts_source"] != "media_pts":
+        raise ImportValidationError(f"{ctx}.preprocess.pts_source must be 'media_pts', got {prep['pts_source']!r}")
+    return "media_pts"
 
 
 def _load_manifest(path: pathlib.Path, target_sid: str, target_ep: int) -> list[ManifestEntry]:
     text = _read_text(path, "--frame-manifest")
     entries: list[ManifestEntry] = []
-    sid_flags: set[bool] = set(); ep_flags: set[bool] = set(); seen_eof = False
+    sid_flags: set[bool] = set(); ep_flags: set[bool] = set()
+    schema_flags: set[bool] = set(); pts_sources: set[str] = set(); seen_eof = False
     for ln, raw in enumerate(text.splitlines(), 1):
         if not raw.strip():
             continue
@@ -638,6 +643,8 @@ def _load_manifest(path: pathlib.Path, target_sid: str, target_ep: int) -> list[
             raise ImportValidationError(f"{path}:{ln}: invalid manifest row")
         schema = obj.get("schema")
         if schema == "vb.offline-eof/1":
+            if not entries or False in schema_flags:
+                raise ImportValidationError(f"{path}:{ln}: vb.offline-eof/1 requires preceding vb.offline-frame/1 rows")
             seen_eof = True
             if obj.get("eof_reason") != "eof":
                 raise ImportValidationError(f"{path}:{ln}: manifest EOF eof_reason must be 'eof', got {obj.get('eof_reason')!r}")
@@ -649,13 +656,19 @@ def _load_manifest(path: pathlib.Path, target_sid: str, target_ep: int) -> list[
                 raise ImportValidationError(f"{path}:{ln}: manifest EOF stream_epoch != {target_ep}")
             if _parse_int(obj.get("total_frames"), f"manifest[{ln}].total_frames", min_val=1) != len(entries):
                 raise ImportValidationError(f"{path}:{ln}: manifest EOF total_frames != {len(entries)}")
-            _check_manifest_pts_source(obj, f"{path}:{ln}")
+            if (ps := _check_manifest_pts_source(obj, f"{path}:{ln}")) is not None:
+                pts_sources.add(ps)
             continue
-        if "schema" in obj and schema != "vb.offline-frame/1":
+        is_native = "schema" in obj
+        if is_native and schema != "vb.offline-frame/1":
             raise ImportValidationError(f"{path}:{ln}: unsupported manifest schema {schema!r}")
+        schema_flags.add(is_native)
+        if len(schema_flags) > 1:
+            raise ImportValidationError(f"{path}:{ln}: cannot mix native vb.offline-frame/1 and plain manifest rows")
         if any(k not in obj for k in ("presentation_index", "media_pts_ns", "src_w", "src_h")):
             raise ImportValidationError(f"{path}:{ln}: invalid manifest row")
-        _check_manifest_pts_source(obj, f"{path}:{ln}")
+        if (ps := _check_manifest_pts_source(obj, f"{path}:{ln}")) is not None:
+            pts_sources.add(ps)
         rsid, rep = obj.get("stream_id"), obj.get("stream_epoch")
         sid_flags.add(rsid is not None); ep_flags.add(rep is not None)
         if rsid is not None and (not isinstance(rsid, str) or rsid != target_sid):
@@ -670,6 +683,11 @@ def _load_manifest(path: pathlib.Path, target_sid: str, target_ep: int) -> list[
         ))
     if not entries or len(sid_flags) > 1 or len(ep_flags) > 1:
         raise ImportValidationError(f"{path}: empty manifest or inconsistent stream_id/stream_epoch presence")
+    if True in schema_flags:
+        if not seen_eof:
+            raise ImportValidationError(f"{path}: native vb.offline-frame/1 manifest missing trailing vb.offline-eof/1")
+        if pts_sources != {"media_pts"}:
+            raise ImportValidationError(f"{path}: native manifest must declare preprocess.pts_source='media_pts'")
     w0, h0 = entries[0].src_w, entries[0].src_h
     for i, e in enumerate(entries):
         if e.presentation_index != i or (e.src_w, e.src_h) != (w0, h0) or (i > 0 and e.media_pts_ns < entries[i - 1].media_pts_ns):
