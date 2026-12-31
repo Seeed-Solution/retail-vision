@@ -289,6 +289,17 @@ def test_api_version_and_stage2_absent(lib: ctypes.CDLL) -> None:
     assert "unknown analyzer" in err
 
 
+def test_c_api_rejects_text_vote_requiring_stage2(lib: ctypes.CDLL) -> None:
+    pipe, err = _create(lib, {
+        "analyzers": [{
+            "name": "text_vote",
+            "config": {"source": "stage2", "min_votes": 2},
+        }],
+    })
+    assert pipe is None
+    assert "stage2" in err.lower()
+
+
 def test_slot_coverage_without_tracker(lib: ctypes.CDLL) -> None:
     pipe, err = _create(lib, {
         "tracker": {"enabled": False},

@@ -41,11 +41,6 @@ jobs:
           assert "gstreamer_soft" in video.available_sources()
           PY
 
-      - name: Original-resolution source (needs OpenCV)
-        run: |
-          pip install opencv-python-headless
-          PYTHONPATH=core-py python -m pytest core-py/retail_core/tests/test_native_source.py -q
-
   core-cpp:
     name: core-cpp (shared logic)
     runs-on: ubuntu-latest
@@ -118,11 +113,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake pkg-config build-essential \
+            cmake ninja-build pkg-config build-essential ffmpeg \
             libturbojpeg0-dev libssl-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-libav ffmpeg
+            gstreamer1.0-libav gstreamer1.0-tools
 
       - name: ONNX Runtime 1.20.1 (x64, sha256 pinned)
         run: |
@@ -132,29 +127,60 @@ jobs:
           sudo mkdir -p /opt/onnxruntime
           sudo tar -xzf /tmp/ort.tgz -C /opt/onnxruntime --strip-components=1
 
-      # VB_BUILD_CPU (spec §8): native core + cpu backend, tests on. The
-      # feature flags must match the production image (docker/base-cpu.Dockerfile
-      # builds with -DVB_WITH_GST=ON): with GST off, the RTSP pipeline injection
-      # path was never compiled here, so a defect in it could only surface on a
-      # board.
-      - name: Native build + ctest
-        run: |
-          cmake -S core-cpp/vb -B build/vb -DCMAKE_BUILD_TYPE=Release \
-            -DVB_BACKENDS="cpu" -DVB_WITH_GST=ON -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON \
-            -DVB_TESTS=ON -DORT_ROOT=/opt/onnxruntime
-          cmake --build build/vb -j"$(nproc)"
-          ctest --test-dir build/vb --output-on-failure
+      # VB_BUILD_CPU (spec §8): native core + cpu backend + C ABI, tests on.
+      # Sync uv first so CTest stage2_runtime can invoke `uv run --no-sync`
+      # without returning 77. Also build no-TLS binary for negative TLS tests.
+      - name: Sync Python env
+        run: uv sync
 
-      # The native tests are not decoration: test_standalone*.py drive the
-      # real binary, and without VB_RUNTIME_BIN they cannot find it (absolute
-      # path, so a different cwd in a later step does not matter).
-      - name: Python tests
+      - name: Native build (TLS + C ABI + CPU + GST + JPEG) + ctest
+        run: |
+          cmake -S core-cpp/vb -B build/vb -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVB_BACKENDS="cpu" -DVB_BUILD_C_API=ON -DVB_WITH_GST=ON \
+            -DVB_WITH_JPEG=ON -DVB_WITH_TLS=ON -DVB_TESTS=ON \
+            -DORT_ROOT=/opt/onnxruntime
+          cmake --build build/vb -j"$(nproc)"
+          ctest --test-dir build/vb -N > build/vb/ctest_list.txt
+          ctest --test-dir build/vb -V --output-junit build/vb/ctest.xml | tee build/vb/ctest.log
+          uv run python tools/check_zero_skip.py \
+            --ctest-list build/vb/ctest_list.txt \
+            --ctest-log build/vb/ctest.log \
+            --ctest-xml build/vb/ctest.xml \
+            --require-marker "snapshot: crop bounds enforced"
+
+      - name: Native build (no-TLS)
+        run: |
+          cmake -S core-cpp/vb -B build/notls -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DVB_BACKENDS="" -DVB_WITH_TLS=OFF -DVB_WITH_GST=OFF \
+            -DVB_WITH_JPEG=OFF -DVB_TESTS=OFF
+          cmake --build build/notls --target vb-runtime -j"$(nproc)"
+
+      # Explicit zero-skip grouped execution: pass VB_RUNTIME_BIN,
+      # VB_RUNTIME_BIN_NOTLS, VB_ALGO_C_LIB, VB_STAGE2_RUNTIME_BIN, and
+      # VB_TEST_BROKER. Only the sibling-repo fire-smoke smoother parity test
+      # is deselected on standalone CI where fire-smoke-vision is not checked out.
+      - name: Python tests (portable zero-skip + real broker)
         env:
           VB_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
+          VB_RUNTIME_BIN_NOTLS: ${{ github.workspace }}/build/notls/vb-runtime
+          VB_ALGO_C_LIB: ${{ github.workspace }}/build/vb/libvb_algo_c.so
           VB_STAGE2_RUNTIME_BIN: ${{ github.workspace }}/build/vb/vb-runtime
+          VB_TEST_BROKER: 127.0.0.1:18839
         run: |
-          uv sync
-          uv run pytest -q
+          docker run --rm -d --name ci-mosq -p 127.0.0.1:18839:1883 \
+            eclipse-mosquitto:2.0 mosquitto -c /mosquitto-no-auth.conf
+          trap 'docker rm -f ci-mosq >/dev/null 2>&1 || true' EXIT
+          python3 -c 'import socket, time
+          for _ in range(50):
+              try:
+                  with socket.create_connection(("127.0.0.1", 18839), 0.2):
+                      break
+              except OSError:
+                  time.sleep(0.1)
+          else:
+              raise SystemExit("mosquitto did not become ready")'
+          uv run --with opencv-python-headless pytest -v -k "not test_temporal_debounce_matches_live_fire_smoke_smoother" --junitxml=build/pytest.xml
+          uv run python tools/check_zero_skip.py --pytest-xml build/pytest.xml
 
       # §6.14.2: the stable external surface may only grow within the
       # same schema id / base major; removals/renames/changes fail here.

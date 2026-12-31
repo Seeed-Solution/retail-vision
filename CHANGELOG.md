@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### vision-base
+
+- **`vb::Analyzer` vtable layout (`core-cpp/vb/include/vb/analyzer.h`)**:
+  moved `set_stage2_available()` and `text_vote_dedup_count()` after
+  `state_json()` so existing vtable slot offsets are preserved; any C++
+  consumers compiled against the intermediate layout must be recompiled.
+- Native config validation now rejects unknown `backend.decoder.*` keys,
+  explicit `null` values for `align`/`nms_threshold`/`jpeg_quality`, and
+  non-integer `jpeg_quality` (e.g. `85.0`).
+- `Runtime::add_stream_locked` enforces `open_timeout_s` before and after
+  `open()` with bounded backoff, clears transient `open()` errors upon
+  success before ROI handshake, and wakes in-flight sources on stop/remove.
+- Added `tools/check_zero_skip.py` (exact-line exemptions, case-insensitive
+  whole-word skip scanner) and wired it into CI.
+
 ### retail_core 0.2.1
 
 - **`retail_core.native.NativeVideoSource`**: newest frame at the original

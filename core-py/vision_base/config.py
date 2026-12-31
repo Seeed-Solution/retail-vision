@@ -159,11 +159,14 @@ def merge_plugins(config_plugins, app_plugins, *,
 # every add, which the supervisor retries forever.
 BUILTIN_ANALYZERS = frozenset({
     "line_cross", "zone", "dwell", "speed", "direction", "count_threshold",
-    "pose_angle", "slot_coverage", "temporal_debounce", "stage2", "text_vote",
+    "pose_angle", "slot_coverage", "temporal_debounce", "text_vote",
 })
+# Stream-level analyzer names handled directly by Runtime::add_stream_locked
+# rather than create_analyzer().
+STREAM_SPECIAL_ANALYZERS = frozenset({"stage2"})
 # Backends that also implement top-left letterboxing; others only do center.
 # Mirrors align_supported() in core-cpp/vb/src/runtime.cpp.
-TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn", "trt"})
+TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn", "trt", "synthetic"})
 
 
 def _check_options(options: dict, path: str) -> None:
@@ -199,7 +202,8 @@ def _check_options(options: dict, path: str) -> None:
             name = a.get("name")
             if not isinstance(name, str) or not name:
                 _err(f"{p}.name", "required")
-            if not (name in BUILTIN_ANALYZERS or name.startswith("plugin:")):
+            if not (name in BUILTIN_ANALYZERS or name in STREAM_SPECIAL_ANALYZERS
+                    or name.startswith("plugin:")):
                 _err(f"{p}.name", f"unknown analyzer {name!r}")
             if "config" not in a:
                 _err(f"{p}.config", "required")
