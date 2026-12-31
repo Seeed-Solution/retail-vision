@@ -1,20 +1,14 @@
 """Unit tests for tools/vb_parity.py including importer round-trip (M0-PR1b)."""
 from __future__ import annotations
 
-import json
-import pathlib
-import subprocess
-import sys
+import json, os, pathlib, subprocess, sys
 from typing import Any
-
 import pytest
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
+ROOT = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(ROOT / "tools"))
 import vb_parity as par
 
-IMP_SCRIPT = str(ROOT / "tools" / "vb_import_external.py")
-PAR_SCRIPT = str(ROOT / "tools" / "vb_parity.py")
+IMP_SCRIPT, PAR_SCRIPT = str(ROOT / "tools" / "vb_import_external.py"), str(ROOT / "tools" / "vb_parity.py")
 
 
 def _write_jsonl(path: pathlib.Path, rows: list[dict[str, Any]]) -> pathlib.Path:
@@ -52,27 +46,13 @@ def _run(script: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_end_to_end_import_to_strict_parity_and_completeness_lock(tmp_path: pathlib.Path):
-    manifest = _write_jsonl(tmp_path / "m.jsonl", [
-        {"presentation_index": 0, "media_pts_ns": 1_000_000_000, "src_w": 1000, "src_h": 500},
-        {"presentation_index": 1, "media_pts_ns": 1_040_000_000, "src_w": 1000, "src_h": 500},
-    ])
-    ext_in = _write_jsonl(tmp_path / "ext.jsonl", [
-        {"schema": "vb.external-det/1", "presentation_index": 0, "pts_s": 1.0,
-         "detections": [{"class_id": 0, "score": 0.9, "bbox": [100, 50, 300, 250]}]},
-        {"schema": "vb.external-det/1", "presentation_index": 1, "pts_ms": 1040.0, "detections": []},
-    ])
-    ds_in = _write_jsonl(tmp_path / "ds.jsonl", [
-        {"frame_num": 0, "buf_pts": 1_000_000_000, "objects": [
-            {"class_id": 0, "confidence": 0.9, "rect_params": {"left": 100, "top": 50, "width": 200, "height": 200}}]},
-        {"frame_num": 1, "buf_pts": 1_040_000_000, "objects": []},
-    ])
+    manifest = _write_jsonl(tmp_path / "m.jsonl", [{"presentation_index": 0, "media_pts_ns": 1_000_000_000, "src_w": 1000, "src_h": 500}, {"presentation_index": 1, "media_pts_ns": 1_040_000_000, "src_w": 1000, "src_h": 500}])
+    ext_in = _write_jsonl(tmp_path / "ext.jsonl", [{"schema": "vb.external-det/1", "presentation_index": 0, "pts_s": 1.0, "detections": [{"class_id": 0, "score": 0.9, "bbox": [100, 50, 300, 250]}]}, {"schema": "vb.external-det/1", "presentation_index": 1, "pts_ms": 1040.0, "detections": []}])
+    ds_in = _write_jsonl(tmp_path / "ds.jsonl", [{"frame_num": 0, "buf_pts": 1_000_000_000, "objects": [{"class_id": 0, "confidence": 0.9, "rect_params": {"left": 100, "top": 50, "width": 200, "height": 200}}]}, {"frame_num": 1, "buf_pts": 1_040_000_000, "objects": []}])
     ref_out, got_out, rep_j = tmp_path / "ref.jsonl", tmp_path / "got.jsonl", tmp_path / "rep.json"
     assert _run(IMP_SCRIPT, "--format", "external", "--in", str(ext_in), "--out", str(ref_out), "--frame-manifest", str(manifest)).returncode == 0
     assert _run(IMP_SCRIPT, "--format", "deepstream", "--in", str(ds_in), "--out", str(got_out), "--frame-manifest", str(manifest)).returncode == 0
-
-    rp = _run(PAR_SCRIPT, "--ref", str(ref_out), "--got", str(got_out),
-              "--gate-iou-p10", "0.99", "--gate-max-count-diff", "0", "--gate-class-agree", "1.0", "--gate-score-mae", "0.001",
-              "--json-out", str(rep_j))
+    rp = _run(PAR_SCRIPT, "--ref", str(ref_out), "--got", str(got_out), "--gate-iou-p10", "0.99", "--gate-max-count-diff", "0", "--gate-class-agree", "1.0", "--gate-score-mae", "0.001", "--json-out", str(rep_j))
     assert rp.returncode == 0, rp.stdout + rp.stderr
     rep = json.loads(rep_j.read_text(encoding="utf-8"))
     assert rep["strict_verified"] is True and rep["alignment_pass"] is True and rep["gt_metrics"] is None
@@ -309,7 +289,6 @@ def test_codex_pr1b_m1_m2_m3_m4_m5_n1_n2_regressions(tmp_path: pathlib.Path):
 
 
 def test_r2_alias_key_conflicts_and_output_collision_guards(tmp_path: pathlib.Path):
-    import os
     s_p = _make_offline(tmp_path / "s.jsonl", [{"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.0, 0.0, 1.0, 1.0])]}])
     coco = tmp_path / "c.json"
     coco.write_text('{"images":[{"id":10,"width":1000,"height":1000}],"annotations":[{"image_id":10,"category_id":7,"bbox":[0,0,1000,1000]}]}', encoding="utf-8")
@@ -335,7 +314,6 @@ def test_r2_alias_key_conflicts_and_output_collision_guards(tmp_path: pathlib.Pa
 
 
 def test_r3_r4_render_diff_batch_preflight_and_pairwise_collisions(tmp_path: pathlib.Path, monkeypatch):
-    import os
     ref_p = _make_offline(tmp_path / "r.jsonl", [
         {"presentation_index": 0, "media_pts_ns": 0, "detections": [_det([0.1, 0.1, 0.2, 0.2]), _det([0.3, 0.3, 0.4, 0.4])]},
         {"presentation_index": 1, "media_pts_ns": 40_000_000, "detections": [_det([0.1, 0.1, 0.2, 0.2])]},
@@ -379,25 +357,35 @@ def test_r3_r4_render_diff_batch_preflight_and_pairwise_collisions(tmp_path: pat
     assert par.main(base_args) == 0 and not png0.is_symlink() and len(calls) == 2
 
 
-def test_r5_r6_unified_file_vs_directory_and_dotdot_role_conflicts(tmp_path: pathlib.Path, monkeypatch):
+def test_r5_r6_r7_unified_plan_dotdot_roles_and_hardlinks(tmp_path: pathlib.Path, monkeypatch):
     ref_p = _make_offline(tmp_path / "r.jsonl", [{"presentation_index": 0, "media_pts_ns": 0}, {"presentation_index": 1, "media_pts_ns": 1_000_000_000}])
-    vid = tmp_path / "v.mp4"; vid.write_bytes(b"vid"); calls: list[list[str]] = []
+    orig_ref, vid, calls = ref_p.read_bytes(), tmp_path / "v.mp4", []
+    vid.write_bytes(b"vid")
     monkeypatch.setattr(par.shutil, "which", lambda _: "/usr/bin/ffmpeg")
     monkeypatch.setattr(par.subprocess, "run", lambda cmd, **kw: (calls.append(cmd), subprocess.CompletedProcess(cmd, 1, "", ""))[1])
     for mode_pil in (lambda _: object(), lambda _: (_ for _ in ()).throw(ImportError("no PIL"))):
         monkeypatch.setattr(par.importlib, "import_module", mode_pil)
-        d1 = tmp_path / f"c1_{id(mode_pil)}"; out1 = d1 / "out"; out1.mkdir(parents=True)
+        tag = str(id(mode_pil))
+        d1 = tmp_path / f"c1_{tag}"; out1 = d1 / "out"; out1.mkdir(parents=True)
         j1 = d1 / "j"; j1.write_text("previous report", encoding="utf-8")
         for bad_md in (out1 / "diff_ref0_got0.png" / "report.md", out1 / "diff_ref0_got0.png" / ".." / "m"):
             assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(out1), "--json-out", str(j1), "--md-out", str(bad_md)]) == 2
             assert j1.read_text(encoding="utf-8") == "previous report" and list(out1.iterdir()) == [] and not calls
-        d2 = tmp_path / f"c2_{id(mode_pil)}"; d2.mkdir()
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d2 / "out"), "--json-out", str(d2 / "out"), "--md-out", str(d2 / "m")]) == 2
-        assert list(d2.iterdir()) == [] and not calls
-        d3 = tmp_path / f"c3_{id(mode_pil)}"; d3.mkdir()
+        d2 = tmp_path / f"c2_{tag}"; d2.mkdir()
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d2 / "out"), "--json-out", str(d2 / "out"), "--md-out", str(d2 / "m")]) == 2 and list(d2.iterdir()) == [] and not calls
+        d3 = tmp_path / f"c3_{tag}"; d3.mkdir()
         for j_arg, m_arg in ((d3 / "a", d3 / "a" / "b.md"), (d3 / "a" / "b.json", d3 / "a"), (d3 / "a", d3 / "a" / ".." / "m"), (d3 / "a" / ".." / "j", d3 / "a")):
             assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--json-out", str(j_arg), "--md-out", str(m_arg)]) == 2 and list(d3.iterdir()) == []
-        d4 = tmp_path / f"c4_{id(mode_pil)}"; (d4 / "sub").mkdir(parents=True)
-        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d4), "--json-out", str(d4 / "j"), "--md-out", str(d4 / "sub" / ".." / "m")]) == 0
-        assert (d4 / "j").is_file() and (d4 / "m").is_file()
-        calls.clear()
+        # R7-M1: nonexistent intermediate a/.. must NOT skip hardlink inode checks on reports or planned PNGs
+        d5 = tmp_path / f"c5_{tag}"; d5.mkdir(); os.link(ref_p, d5 / "j")
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--json-out", str(d5 / "a" / ".." / "j"), "--md-out", str(d5 / "m")]) == 2 and os.path.samefile(ref_p, d5 / "j") and not (d5 / "m").exists() and not (d5 / "a").exists()
+        os.link(ref_p, d5 / "m2")
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--md-out", str(d5 / "a" / ".." / "m2"), "--json-out", str(d5 / "j2")]) == 2 and os.path.samefile(ref_p, d5 / "m2") and not (d5 / "j2").exists()
+        d6 = tmp_path / f"c6_{tag}"; o6 = d6 / "out"; o6.mkdir(parents=True); os.link(ref_p, o6 / "diff_ref0_got0.png")
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d6 / "a" / ".." / "out"), "--json-out", str(d6 / "j"), "--md-out", str(d6 / "m")]) == 2 and os.path.samefile(ref_p, o6 / "diff_ref0_got0.png") and not (d6 / "j").exists() and not calls
+        d7 = tmp_path / f"c7_{tag}"; o7 = d7 / "out"; o7.mkdir(parents=True); p7a = o7 / "diff_ref0_got0.png"; p7a.write_bytes(b"old"); os.link(p7a, o7 / "diff_ref1_got1.png")
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d7 / "a" / ".." / "out"), "--json-out", str(d7 / "j"), "--md-out", str(d7 / "m")]) == 2 and p7a.read_bytes() == b"old" and not (d7 / "j").exists() and not calls
+        # Valid non-conflicting ../ control passes
+        d4 = tmp_path / f"c4_{tag}"; (d4 / "sub").mkdir(parents=True)
+        assert par.main(["--ref", str(ref_p), "--got", str(ref_p), "--video", str(vid), "--render-diff-dir", str(d4), "--json-out", str(d4 / "j"), "--md-out", str(d4 / "sub" / ".." / "m")]) == 0 and (d4 / "j").is_file() and (d4 / "m").is_file()
+        assert ref_p.read_bytes() == orig_ref; calls.clear()

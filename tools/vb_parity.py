@@ -711,50 +711,60 @@ def _safe_resolve(p: pathlib.Path, label: str) -> pathlib.Path:
         raise ParityValidationError(f"{label} invalid path {p}: {exc}") from exc
 
 
+def _exec_file_path(raw_p: pathlib.Path, label: str) -> pathlib.Path:
+    if raw_p.name in ("", ".", ".."):
+        raise ParityValidationError(f"{label} points to a directory: {raw_p}")
+    return _safe_resolve(raw_p.parent, label) / raw_p.name
+
+
 def _validate_output_plan(
     input_paths: list[pathlib.Path],
     file_outputs: list[tuple[str, pathlib.Path]],
     dir_outputs: list[tuple[str, pathlib.Path]],
-) -> None:
+) -> tuple[dict[tuple[str, pathlib.Path], pathlib.Path], dict[tuple[str, pathlib.Path], pathlib.Path]]:
     file_res: set[pathlib.Path] = set(); file_ino: set[tuple[int, int]] = set(); req_dirs: set[pathlib.Path] = set()
+    exec_files: dict[tuple[str, pathlib.Path], pathlib.Path] = {}; exec_dirs: dict[tuple[str, pathlib.Path], pathlib.Path] = {}
     for p in input_paths:
-        file_res.add(_safe_resolve(p, "input"))
+        res = _safe_resolve(p, "input"); file_res.add(res)
         try:
-            st = p.stat(); file_ino.add((st.st_dev, st.st_ino))
+            st = res.stat(); file_ino.add((st.st_dev, st.st_ino))
         except OSError:
             pass
-    for label, out_p in file_outputs:
-        res = _safe_resolve(out_p, label)
-        if res in file_res:
-            raise ParityValidationError(f"{label} collides with protected input/output path: {out_p}")
-        if out_p.name in ("", ".", "..") or res.is_dir():
-            raise ParityValidationError(f"{label} points to a directory: {out_p}")
-        if out_p.exists():
-            st = out_p.stat()
+    for label, raw_p in file_outputs:
+        exec_p = _exec_file_path(raw_p, label); res = _safe_resolve(exec_p, label)
+        if res in file_res or exec_p in file_res:
+            raise ParityValidationError(f"{label} collides with protected input/output path: {raw_p}")
+        if res.is_dir() or exec_p.is_dir():
+            raise ParityValidationError(f"{label} points to a directory: {raw_p}")
+        if exec_p.exists():
+            st = exec_p.stat()
             if (st.st_dev, st.st_ino) in file_ino:
-                raise ParityValidationError(f"{label} collides with protected inode: {out_p}")
+                raise ParityValidationError(f"{label} collides with protected inode: {raw_p}")
             file_ino.add((st.st_dev, st.st_ino))
-        file_res.add(res); req_dirs.update(res.parents)
-    for label, d_p in dir_outputs:
-        d_res = _safe_resolve(d_p, label)
-        if (d_p.exists() and not d_p.is_dir()) or (d_p.is_symlink() and not d_p.exists()):
-            raise ParityValidationError(f"{label} is not a usable directory: {d_p}")
-        req_dirs.add(d_res); req_dirs.update(d_res.parents)
+        file_res.update((exec_p, res)); exec_files[(label, raw_p)] = exec_p
+        req_dirs.add(exec_p.parent); req_dirs.update(exec_p.parent.parents); req_dirs.update(res.parents)
+    for label, raw_d in dir_outputs:
+        d_entry = (_safe_resolve(raw_d.parent, label) / raw_d.name) if raw_d.name not in ("", ".", "..") else raw_d
+        exec_d = _safe_resolve(raw_d, label)
+        if (exec_d.exists() and not exec_d.is_dir()) or (d_entry.is_symlink() and not d_entry.exists()):
+            raise ParityValidationError(f"{label} is not a usable directory: {raw_d}")
+        req_dirs.add(exec_d); req_dirs.update(exec_d.parents); exec_dirs[(label, raw_d)] = exec_d
     for label, raw_p in (*file_outputs, *dir_outputs):
         for anc in raw_p.parents:
-            if anc.is_symlink() and not anc.exists():
+            anc_e = (_safe_resolve(anc.parent, label) / anc.name) if anc.name not in ("", ".", "..") else anc
+            if anc_e.is_symlink() and not anc_e.exists():
                 raise ParityValidationError(f"{label} parent is a dangling symlink: {anc}")
             req_dirs.add(_safe_resolve(anc, label))
     if file_res & req_dirs:
         raise ParityValidationError(f"path role conflict (required as both file and directory): {sorted(file_res & req_dirs)[0]}")
     for d in req_dirs:
-        if d.exists():
-            if not d.is_dir() or ((st := d.stat()) and (st.st_dev, st.st_ino) in file_ino):
-                raise ParityValidationError(f"required directory conflicts with file/inode: {d}")
+        if d.exists() and (not d.is_dir() or ((st := d.stat()) and (st.st_dev, st.st_ino) in file_ino)):
+            raise ParityValidationError(f"required directory conflicts with file/inode: {d}")
+    return exec_files, exec_dirs
 
 
 def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
-    exec_path = _safe_resolve(out_path.parent, "output") / out_path.name
+    exec_path = _exec_file_path(out_path, "output")
     exec_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: pathlib.Path | None = None
     try:
@@ -787,8 +797,7 @@ def _render_diff_images(
     in_paths = list(output_plan[0]) if output_plan is not None else []
     file_outs = (list(output_plan[1]) if output_plan is not None else []) + [("diff_image", out_png) for _, _, _, out_png in planned]
     dir_outs = [("--render-diff-dir", render_dir)] if render_dir is not None else []
-    if file_outs or dir_outs:
-        _validate_output_plan(in_paths, file_outs, dir_outs)
+    exec_files, exec_dirs = _validate_output_plan(in_paths, file_outs, dir_outs) if (file_outs or dir_outs) else ({}, {})
     if render_dir is None:
         return {"status": "disabled", "reason": None, "rendered": []}
     if video_path is None or not video_path.is_file():
@@ -801,12 +810,11 @@ def _render_diff_images(
         return {"status": "skipped", "reason": "PIL (Pillow) not installed", "rendered": []}
     if pair_by != "pts" or pts_origin != "absolute" or ref.pts_source != "media_pts" or got.pts_source != "media_pts":
         return {"status": "skipped", "reason": "original media_pts not verifiable in current mode", "rendered": []}
-    exec_dir = _safe_resolve(render_dir, "--render-diff-dir")
-    exec_dir.mkdir(parents=True, exist_ok=True)
+    exec_dirs[("--render-diff-dir", render_dir)].mkdir(parents=True, exist_ok=True)
     rendered: list[str] = []
     for item, rf, gf, raw_png in planned:
         assert rf.media_pts_ns is not None
-        out_png = exec_dir / raw_png.name
+        out_png = exec_files[("diff_image", raw_png)]
         if out_png.is_symlink() or out_png.exists():
             out_png.unlink()
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
