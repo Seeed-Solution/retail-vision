@@ -1,5 +1,6 @@
 // vb.event/1 / vb.frame/1 JSON construction (spec BASE-1 §6.10.2, M1.18).
 #include "out/event_json.h"
+#include "out/inv_geom.h"
 
 #include <cmath>
 #include <cstdint>
@@ -60,23 +61,6 @@ double clamp01(double v) {
 int64_t round_even(double v) {
     return static_cast<int64_t>(std::nearbyint(v));
 }
-
-// §6.10.2 rule 2: the letterbox inverse transform runs in double, matching
-// Python's float64. float32 intermediates diverge by 1 ulp at the 6th-decimal
-// rounding boundary (measured 0.441697 vs 0.441698). Same operation order as
-// vision_base.letterbox.to_source_norm / box_to_source_norm.
-struct InvGeom {
-    double src_w, src_h, model_w, model_h, scale, pad_x, pad_y;
-
-    explicit InvGeom(const LetterboxGeom& g)
-        : src_w(g.src_w), src_h(g.src_h), model_w(g.model_w), model_h(g.model_h),
-          scale(g.scale), pad_x(g.pad_x), pad_y(g.pad_y) {}
-
-    double x(double mx) const { return ((mx * model_w - pad_x) / scale) / src_w; }
-    double y(double my) const { return ((my * model_h - pad_y) / scale) / src_h; }
-    double w(double mw) const { return mw * model_w / (scale * src_w); }
-    double h(double mh) const { return mh * model_h / (scale * src_h); }
-};
 
 }  // namespace
 
