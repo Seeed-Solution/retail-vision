@@ -7,6 +7,7 @@
 //     (used by test_pool to exercise the reconnect path).
 #include <climits>
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
 #include <chrono>
 #include <cmath>
@@ -99,32 +100,69 @@ public:
     explicit SyntheticSource(SyntheticParams p) : p_(p) {}
 
     bool open(std::string& err) override {
-        (void)err;
-        if (p_.open_delay_ms > 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(p_.open_delay_ms));
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
+        // If close() arrived before the first open() ever succeeded (e.g.
+        // Runtime::stop() cancelling an in-flight add), fail immediately.
+        // After a prior successful open, close()+open() is a reconnect.
+        if (closed_ && !ever_opened_) {
+            err = "source closed";
+            return false;
+        }
+        closed_ = false;
+        if (p_.open_delay_ms > 0) {
+            if (cv_.wait_for(lk, std::chrono::milliseconds(p_.open_delay_ms),
+                             [this] { return closed_; })) {
+                err = "source closed";
+                return false;
+            }
+        }
+        ever_opened_ = true;
         next_tick_s_ = now_s();
+        delay_target_s_ = 0.0;
         return true;
     }
 
     int read(FrameBuf& out, int timeout_ms) override {
-        (void)timeout_ms;  // pacing below already bounds the wait
-        if (p_.read_delay_ms > 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(p_.read_delay_ms));
-        double target;
+        uint64_t seq = 0;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            target = next_tick_s_;
+            std::unique_lock<std::mutex> lk(mu_);
+            if (closed_) return -1;
+            const double slice_limit_s =
+                timeout_ms > 0 ? now_s() + static_cast<double>(timeout_ms) / 1000.0 : 0.0;
+
+            if (p_.read_delay_ms > 0) {
+                if (delay_target_s_ <= 0.0) {
+                    delay_target_s_ = now_s() + static_cast<double>(p_.read_delay_ms) / 1000.0;
+                }
+                const double now = now_s();
+                if (delay_target_s_ > now) {
+                    const bool sliced = timeout_ms > 0 && slice_limit_s < delay_target_s_;
+                    const double wait_until = sliced ? slice_limit_s : delay_target_s_;
+                    if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
+                                     [this] { return closed_; })) {
+                        return -1;
+                    }
+                    if (sliced) {
+                        return 0;  // timeout_ms elapsed before read_delay_ms completed
+                    }
+                }
+                delay_target_s_ = 0.0;
+            }
+
+            const double now = now_s();
+            if (next_tick_s_ > now) {
+                const bool sliced = timeout_ms > 0 && slice_limit_s < next_tick_s_;
+                const double wait_until = sliced ? slice_limit_s : next_tick_s_;
+                if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
+                                 [this] { return closed_; })) {
+                    return -1;
+                }
+                if (sliced) {
+                    return 0;  // timeout_ms elapsed before next frame tick
+                }
+            }
+            if (closed_) return -1;
             next_tick_s_ += 1.0 / static_cast<double>(p_.fps);
-        }
-        double now = now_s();
-        if (target > now) {
-            std::this_thread::sleep_for(
-                std::chrono::duration<double>(target - now));
-        }
-        uint64_t seq;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
             seq = seq_++;
             if (p_.fail_at_seq != 0 && seq == p_.fail_at_seq) return -1;
         }
@@ -157,22 +195,33 @@ public:
         return 1;
     }
 
-    void close() override {}
+    void close() override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+            delay_target_s_ = 0.0;
+        }
+        cv_.notify_all();
+    }
     const char* decode_path() const override { return "synthetic"; }
 
 private:
     SyntheticParams p_;
     std::mutex mu_;
+    std::condition_variable cv_;
+    bool closed_ = false;
+    bool ever_opened_ = false;
     uint64_t seq_ = 0;
     double next_tick_s_ = 0;
+    double delay_target_s_ = 0;
 };
 
 class SyntheticContext : public InferenceContext, public RawTensorSource {
 public:
     SyntheticContext(int model_w, int model_h, int boxes, double infer_ms,
-                     bool raw)
+                     bool raw, Align align)
         : model_w_(model_w), model_h_(model_h), boxes_(boxes), infer_ms_(infer_ms),
-          raw_(raw) {}
+          raw_(raw), align_(align) {}
 
     // §6.12: raw outputs of the most recent infer() (frames[0]).
     bool last_raw_tensors(std::vector<DevTensor>& out) override {
@@ -191,7 +240,7 @@ public:
         for (size_t i = 0; i < n; ++i) {
             const FrameBuf& f = *frames[i];
             DetectionResult& r = out[i];
-            r.geom = LetterboxGeom::fit(f.w, f.h, model_w_, model_h_, Align::Center);
+            r.geom = LetterboxGeom::fit(f.w, f.h, model_w_, model_h_, align_);
             r.dets.clear();
             r.kpts.clear();
             for (int k = 0; k < boxes_; ++k) {
@@ -242,6 +291,7 @@ private:
     int model_w_, model_h_, boxes_;
     double infer_ms_;
     bool raw_;
+    Align align_ = Align::Center;
     std::mutex raw_mu_;
     std::vector<DevTensor> last_raw_;
 };
@@ -258,6 +308,10 @@ public:
             if (j.contains("model_h")) model_h_ = j.at("model_h").get<int>();
             if (j.contains("boxes")) boxes_ = std::max(0, j.at("boxes").get<int>());
             if (j.contains("infer_ms")) infer_ms_ = j.at("infer_ms").get<double>();
+            auto aj = j.find("align");
+            if (aj != j.end() && aj->is_string()) {
+                align_ = align_from_string(aj->get<std::string>());
+            }
             auto dj = j.find("decoder");
             if (dj != j.end() && dj->is_object())
                 raw_ = dj->value("type", std::string()) == "raw";  // §6.12
@@ -292,13 +346,14 @@ public:
         (void)index;
         (void)err;
         return std::make_unique<SyntheticContext>(model_w_, model_h_, boxes_, infer_ms_,
-                                                  raw_);
+                                                  raw_, align_);
     }
 
 private:
     int max_batch_ = 2, model_w_ = 640, model_h_ = 640, boxes_ = 3;
     double infer_ms_ = 0;
     bool raw_ = false;
+    Align align_ = Align::Center;
 };
 
 }  // namespace

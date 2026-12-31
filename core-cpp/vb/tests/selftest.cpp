@@ -28,8 +28,20 @@ int run_letterbox(const std::string& path) {
         auto model = c.at("model");
         vb::Align a = (c.at("align").get<std::string>() == "center") ? vb::Align::Center
                                                                      : vb::Align::TopLeft;
-        auto g = vb::letterbox_fit(src[0].get<int>(), src[1].get<int>(),
-                                   model[0].get<int>(), model[1].get<int>(), a);
+        vb::LetterboxGeom g;
+        if (c.contains("crop_px")) {
+            auto cp = c.at("crop_px");
+            auto local = vb::letterbox_fit(cp[2].get<int>(), cp[3].get<int>(),
+                                           model[0].get<int>(), model[1].get<int>(), a);
+            g = local;
+            g.src_w = src[0].get<int>();
+            g.src_h = src[1].get<int>();
+            g.pad_x = local.pad_x - cp[0].get<int>() * local.scale;
+            g.pad_y = local.pad_y - cp[1].get<int>() * local.scale;
+        } else {
+            g = vb::letterbox_fit(src[0].get<int>(), src[1].get<int>(),
+                                  model[0].get<int>(), model[1].get<int>(), a);
+        }
         for (const auto& p : c.at("points")) {
             float sx, sy;
             g.to_source_norm(p.at("model")[0].get<float>(),

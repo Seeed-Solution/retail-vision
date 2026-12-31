@@ -730,6 +730,111 @@ int main(int argc, char** argv) {
         w.stop();
         std::printf("remove timeout (no success, %lld ms): OK\n", (long long)dt);
     }
+    // ---- 8b) R2 M1: after busy-timeout remove fails, source_thread stays
+    //          alive, emits strictly increasing frame seqs, and a later remove
+    //          succeeds cleanly once the slow frame completes. ----
+    {
+        struct SlowFirst {
+            std::atomic<int> calls{0};
+        };
+        class SlowFirstContext final : public InferenceContext {
+        public:
+            SlowFirstContext(std::unique_ptr<InferenceContext> inner,
+                             std::shared_ptr<SlowFirst> st)
+                : inner_(std::move(inner)), st_(std::move(st)) {}
+            int infer(const FrameBuf* const* batch, size_t n, float score_thr, float nms_thr,
+                      DetectionResult* out, std::string& err) override {
+                if (st_->calls.fetch_add(1) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2600));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return inner_->infer(batch, n, score_thr, nms_thr, out, err);
+            }
+        private:
+            std::unique_ptr<InferenceContext> inner_;
+            std::shared_ptr<SlowFirst> st_;
+        };
+        class SlowFirstBackend final : public Backend {
+        public:
+            explicit SlowFirstBackend(std::shared_ptr<SlowFirst> st) : st_(std::move(st)) {
+                std::string e;
+                delegate_ = create_backend("synthetic", R"({"name":"synthetic","infer_ms":0})", e);
+                CHECK(delegate_ != nullptr);
+            }
+            const char* name() const override { return "slow_first"; }
+            Caps caps() const override { return delegate_->caps(); }
+            std::pair<int, int> model_hw() const override { return delegate_->model_hw(); }
+            std::string model_sha256() const override { return "slow_first"; }
+            std::unique_ptr<FrameSource> create_source(const StreamSpec& s, std::string& e) override {
+                return delegate_->create_source(s, e);
+            }
+            std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                auto c = delegate_->create_context(i, e);
+                if (!c) return nullptr;
+                return std::make_unique<SlowFirstContext>(std::move(c), st_);
+            }
+        private:
+            std::shared_ptr<SlowFirst> st_;
+            std::unique_ptr<Backend> delegate_;
+        };
+
+        auto st = std::make_shared<SlowFirst>();
+        Writer w;
+        Capture cap;
+        cap.install(w);
+        RuntimeConfig cfg;
+        cfg.backend_name = "slow_first";
+        cfg.contexts = 1;
+        cfg.open_timeout_s = 2.0;
+        Runtime rt(std::make_unique<SlowFirstBackend>(st), cfg, w);
+        std::string err;
+        CHECK(rt.start(err));
+        rt.handle_line(add_line(0, "synthetic://?w=64&h=48&fps=30", Json::array()));
+        CHECK(wait_until([&] { return rt.stream(0) != nullptr; }));
+        auto s = rt.stream(0);
+        CHECK(s != nullptr);
+        CHECK(wait_until([&] { return busy(s); }, 2000));
+
+        // 1) First remove hits 2s busy timeout and MUST fail without killing source_thread.
+        rt.handle_line(Json{{"op", "remove"}, {"req", "rm-busy-1"}, {"stream_index", 0}});
+        Json r1 = wait_reply(cap, "rm-busy-1");
+        CHECK(!r1.is_null() && r1.at("ok").get<bool>() == false);
+        CHECK(r1.at("error").get<std::string>().find("timeout") != std::string::npos);
+        CHECK(!cap.has_control("stream_state", "state", "stopped"));
+
+        // 2) After slow frame 0 finishes, source_thread must keep delivering
+        //    frames with strictly increasing seq numbers.
+        auto get_seqs = [&]() -> std::vector<uint64_t> {
+            std::lock_guard<std::mutex> lk(cap.mu);
+            std::vector<uint64_t> out;
+            for (const auto& rec : cap.recs) {
+                if (rec.magic == "VBR1" && rec.stream_index == 0 && rec.bytes.size() >= 20) {
+                    uint64_t seq = 0;
+                    std::memcpy(&seq, rec.bytes.data() + 12, 8);
+                    out.push_back(seq);
+                }
+            }
+            return out;
+        };
+        CHECK(wait_until([&] { return get_seqs().size() >= 4; }, 5000));
+        auto seqs = get_seqs();
+        CHECK(seqs.size() >= 4);
+        for (size_t i = 1; i < seqs.size(); ++i) {
+            CHECK(seqs[i] > seqs[i - 1]);
+        }
+
+        // 3) Second remove now succeeds cleanly once the slow frame is done.
+        rt.handle_line(Json{{"op", "remove"}, {"req", "rm-busy-2"}, {"stream_index", 0}});
+        Json r2 = wait_reply(cap, "rm-busy-2");
+        CHECK(!r2.is_null() && r2.at("ok").get<bool>() == true);
+        CHECK(cap.has_control("stream_state", "state", "stopped"));
+        CHECK(rt.stream(0) == nullptr);
+        rt.stop();
+        w.stop();
+        std::printf("remove busy-timeout recovery (%zu frames, last seq=%llu) + second remove: OK\n",
+                    seqs.size(), static_cast<unsigned long long>(seqs.back()));
+    }
     {
         // Mid-batch removal: the frame of the removed stream must never land
         // after the remove reply, and a removal that succeeds must be silent
@@ -1098,6 +1203,491 @@ int main(int argc, char** argv) {
             CHECK(WEXITSTATUS(rc) == 1);
             std::printf("start-failure exit code: OK (%d)\n", WEXITSTATUS(rc));
         }
+    }
+
+    // ---- 14) M1 + R4-m1: open() deadline, bounded retry, and err.clear() ----
+    {
+        struct Probe {
+            std::atomic<int> open_calls{0};
+            std::atomic<int> close_calls{0};
+            int delay_ms = 0;
+            int fail_first_n = 0;
+            bool return_ok = false;
+            std::string fail_err = "probe open failed";
+        };
+        class ProbeSource final : public FrameSource {
+        public:
+            explicit ProbeSource(std::shared_ptr<Probe> p) : p_(std::move(p)) {}
+            bool open(std::string& err) override {
+                const int n = ++p_->open_calls;
+                if (p_->delay_ms > 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(p_->delay_ms));
+                if (p_->fail_first_n > 0) {
+                    if (n <= p_->fail_first_n) { err = p_->fail_err; return false; }
+                    return true;
+                }
+                if (!p_->return_ok) { err = p_->fail_err; return false; }
+                return true;
+            }
+            int read(FrameBuf&, int) override { return 0; }
+            void close() override { ++p_->close_calls; }
+            const char* decode_path() const override { return "probe"; }
+        private:
+            std::shared_ptr<Probe> p_;
+        };
+        class ProbeBackend final : public Backend {
+        public:
+            explicit ProbeBackend(std::shared_ptr<Probe> p) : p_(std::move(p)) {
+                std::string e;
+                delegate_ = create_backend("synthetic", "{}", e);
+                CHECK(delegate_ != nullptr);
+            }
+            const char* name() const override { return "probe"; }
+            Caps caps() const override { return delegate_->caps(); }
+            std::pair<int, int> model_hw() const override { return delegate_->model_hw(); }
+            std::string model_sha256() const override { return "probe"; }
+            std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+                return std::make_unique<ProbeSource>(p_);
+            }
+            std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                return delegate_->create_context(i, e);
+            }
+        private:
+            std::shared_ptr<Probe> p_;
+            std::unique_ptr<Backend> delegate_;
+        };
+
+        // Case A: open() fails once after 30ms with open_timeout_s=0.08 ->
+        // remaining 50ms < 100ms backoff -> exits at deadline with open_calls==1.
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 30;
+            probe->return_ok = false;
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.08;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-retry-bound"},
+                {"stream", {{"index", 0}, {"id", "p0"}, {"url", "probe://0"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-retry-bound").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-retry-bound");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "probe open failed");
+            CHECK(probe->open_calls.load() == 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        // Case B: open() returns true AFTER open_timeout_s (150ms > 50ms) ->
+        // must close immediately, fail with "open timeout", and never register.
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 150;
+            probe->return_ok = true;
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.05;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-slow-true"},
+                {"stream", {{"index", 0}, {"id", "p1"}, {"url", "probe://1"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-slow-true").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-slow-true");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "open timeout");
+            CHECK(probe->open_calls.load() == 1);
+            CHECK(probe->close_calls.load() >= 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        // Case C (R4-m1): first open() fails with "pending", second succeeds,
+        // ROI read() keeps returning 0 -> err must have been cleared on open
+        // success so final error is exactly "roi handshake timeout".
+        {
+            auto probe = std::make_shared<Probe>();
+            probe->delay_ms = 5;
+            probe->fail_first_n = 1;
+            probe->fail_err = "pending";
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "probe";
+            cfg.open_timeout_s = 0.25;
+            Runtime rt(std::make_unique<ProbeBackend>(probe), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "open-retry-roi-timeout"},
+                {"stream", {
+                    {"index", 0}, {"id", "p2"}, {"url", "probe://2"},
+                    {"options", {{"roi_crop", {0.1, 0.1, 0.9, 0.9}}}},
+                }},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("open-retry-roi-timeout").is_null(); }, 2000));
+            Json rep = cap.reply_for("open-retry-roi-timeout");
+            CHECK(!rep.value("ok", true));
+            CHECK_STREQ(rep.value("error", std::string()), "roi handshake timeout");
+            CHECK(probe->open_calls.load() == 2);
+            CHECK(probe->close_calls.load() >= 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        std::printf("open deadline + R4-m1 err.clear: OK\n");
+    }
+
+    // ---- 15) M1 + M2: non-blocking op_remove (long read & reconnect backoff)
+    //          and cancel of slow in-flight open() ----
+    {
+        // M1a: registered stream with long read_delay_ms=3000 + healthy stream 1.
+        // Removing stream 0 must wake read(), join outside streams_mu_ so other
+        // stream queries stay unblocked, emit no spurious "reconnecting", and
+        // allow clean index 0 reuse afterwards.
+        {
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            cfg.open_timeout_s = 2.0;
+            cfg.reconnect_delay_s = 2.0;
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            CHECK(b != nullptr);
+            Runtime rt(std::move(b), cfg, w);
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1a-add0"},
+                {"stream", {{"index", 0}, {"id", "slow0"},
+                            {"url", "synthetic://?w=64&h=48&fps=5&read_delay_ms=3000"}}},
+            });
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1a-add1"},
+                {"stream", {{"index", 1}, {"id", "fast1"},
+                            {"url", "synthetic://?w=64&h=48&fps=20"}}},
+            });
+            CHECK(wait_until([&] {
+                return !cap.reply_for("m1a-add0").is_null() &&
+                       !cap.reply_for("m1a-add1").is_null();
+            }, 3000));
+            CHECK(cap.reply_for("m1a-add0").value("ok", false));
+            CHECK(cap.reply_for("m1a-add1").value("ok", false));
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+            // Verify streams_mu_ is released during remove teardown and that
+            // index 0 stays reserved until close()+join() finishes by also
+            // exercising a gated slow-closing source alongside stream 1.
+            const auto t0 = std::chrono::steady_clock::now();
+            rt.handle_line(Json{{"op", "remove"}, {"req", "m1a-rm0"}, {"stream_index", 0}});
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+
+            CHECK(wait_until([&] { return !cap.reply_for("m1a-rm0").is_null(); }, 1000));
+            Json rm_rep = cap.reply_for("m1a-rm0");
+            CHECK(rm_rep.value("ok", false));
+            CHECK(dt_ms < 500);
+            CHECK(rt.stream(0) == nullptr);
+            CHECK(rt.stream(1) != nullptr);
+
+            // Zero spurious "reconnecting" for stream 0; "stopped" must be present.
+            int s0_reconnecting = 0, s0_stopped = 0;
+            for (const auto& j : cap.control("stream_state")) {
+                if (j.value("stream_index", -1) != 0) continue;
+                const std::string st = j.value("state", std::string());
+                if (st == "reconnecting") ++s0_reconnecting;
+                if (st == "stopped") ++s0_stopped;
+            }
+            CHECK(s0_reconnecting == 0);
+            CHECK(s0_stopped >= 1);
+
+            // Index 0 can be reused cleanly after remove finishes.
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1a-reuse0"},
+                {"stream", {{"index", 0}, {"id", "reused0"},
+                            {"url", "synthetic://?w=64&h=48&fps=20"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m1a-reuse0").is_null(); }, 2000));
+            CHECK(cap.reply_for("m1a-reuse0").value("ok", false));
+            CHECK(rt.stream(0) != nullptr);
+            rt.stop();
+            w.stop();
+        }
+
+        // M1a-lock: deterministic barrier inside FrameSource::close() proves
+        // streams_mu_ is NOT held while closing/joining AND stream index 0
+        // remains occupied until teardown finishes.
+        {
+            struct Gate {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool in_close = false;
+                bool allow_close = false;
+                bool closed = false;
+            };
+            class GatedSource final : public FrameSource {
+            public:
+                explicit GatedSource(std::shared_ptr<Gate> g) : g_(std::move(g)) {}
+                bool open(std::string&) override { return true; }
+                int read(FrameBuf&, int timeout_ms) override {
+                    std::unique_lock<std::mutex> lk(g_->mu);
+                    g_->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 20),
+                                    [&] { return g_->closed; });
+                    return g_->closed ? -1 : 0;
+                }
+                void close() override {
+                    std::unique_lock<std::mutex> lk(g_->mu);
+                    g_->closed = true;
+                    g_->in_close = true;
+                    g_->cv.notify_all();
+                    g_->cv.wait_for(lk, std::chrono::milliseconds(2000),
+                                    [&] { return g_->allow_close; });
+                }
+                const char* decode_path() const override { return "gated"; }
+            private:
+                std::shared_ptr<Gate> g_;
+            };
+            class GatedBackend final : public Backend {
+            public:
+                explicit GatedBackend(std::shared_ptr<Gate> g) : g_(std::move(g)) {
+                    std::string e;
+                    delegate_ = create_backend("synthetic", "{}", e);
+                }
+                const char* name() const override { return "gated"; }
+                Caps caps() const override { return delegate_->caps(); }
+                std::pair<int, int> model_hw() const override { return delegate_->model_hw(); }
+                std::string model_sha256() const override { return "gated"; }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec& spec, std::string& e) override {
+                    if (spec.index == 0 && spec.id == "gated0")
+                        return std::make_unique<GatedSource>(g_);
+                    return delegate_->create_source(spec, e);
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return delegate_->create_context(i, e);
+                }
+            private:
+                std::shared_ptr<Gate> g_;
+                std::unique_ptr<Backend> delegate_;
+            };
+
+            auto gate = std::make_shared<Gate>();
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "gated";
+            cfg.open_timeout_s = 2.0;
+            Runtime rt(std::make_unique<GatedBackend>(gate), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "g-add0"},
+                {"stream", {{"index", 0}, {"id", "gated0"}, {"url", "gated://0"}}},
+            });
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "g-add1"},
+                {"stream", {{"index", 1}, {"id", "other1"}, {"url", "synthetic://?w=64&h=48&fps=20"}}},
+            });
+            CHECK(wait_until([&] {
+                return !cap.reply_for("g-add0").is_null() && !cap.reply_for("g-add1").is_null();
+            }, 2000));
+            CHECK(cap.reply_for("g-add0").value("ok", false));
+            CHECK(cap.reply_for("g-add1").value("ok", false));
+
+            std::thread remover([&] {
+                rt.handle_line(Json{{"op", "remove"}, {"req", "g-rm0"}, {"stream_index", 0}});
+            });
+            {
+                std::unique_lock<std::mutex> lk(gate->mu);
+                CHECK(gate->cv.wait_for(lk, std::chrono::milliseconds(1500),
+                                        [&] { return gate->in_close; }));
+            }
+            // While op_remove is blocked inside close(), streams_mu_ must be
+            // unlocked (stream(1) returns immediately) AND index 0 still held!
+            CHECK(rt.stream(1) != nullptr);
+            CHECK(rt.stream(0) != nullptr);
+            {
+                std::lock_guard<std::mutex> lk(gate->mu);
+                gate->allow_close = true;
+            }
+            gate->cv.notify_all();
+            remover.join();
+            CHECK(wait_until([&] { return !cap.reply_for("g-rm0").is_null(); }, 1000));
+            CHECK(cap.reply_for("g-rm0").value("ok", false));
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+
+        // M1b: registered stream in long reconnect backoff (reconnect_delay_s=5.0)
+        // must exit immediately on op_remove without waiting the backoff.
+        {
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "synthetic";
+            cfg.backend_json = R"({"name":"synthetic","infer_ms":0})";
+            cfg.open_timeout_s = 2.0;
+            cfg.reconnect_delay_s = 5.0;
+            std::string err;
+            auto b = create_backend("synthetic", cfg.backend_json, err);
+            CHECK(b != nullptr);
+            Runtime rt(std::move(b), cfg, w);
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1b-add0"},
+                {"stream", {{"index", 0}, {"id", "flaky0"},
+                            {"url", "synthetic://?w=64&h=48&fps=50&fail_at_seq=1"}}},
+            });
+            CHECK(wait_until([&] {
+                for (const auto& j : cap.control("stream_state")) {
+                    if (j.value("stream_index", -1) == 0 &&
+                        j.value("state", std::string()) == "reconnecting")
+                        return true;
+                }
+                return false;
+            }, 3000));
+
+            const auto t0 = std::chrono::steady_clock::now();
+            rt.handle_line(Json{{"op", "remove"}, {"req", "m1b-rm0"}, {"stream_index", 0}});
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(wait_until([&] { return !cap.reply_for("m1b-rm0").is_null(); }, 1000));
+            CHECK(cap.reply_for("m1b-rm0").value("ok", false));
+            CHECK(dt_ms < 500);
+            CHECK(rt.stream(0) == nullptr);
+
+            int s0_reconnecting = 0, s0_stopped = 0;
+            for (const auto& j : cap.control("stream_state")) {
+                if (j.value("stream_index", -1) != 0) continue;
+                const std::string st = j.value("state", std::string());
+                if (st == "reconnecting") ++s0_reconnecting;
+                if (st == "stopped") ++s0_stopped;
+            }
+            CHECK(s0_reconnecting == 1);
+            CHECK(s0_stopped >= 1);
+
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m1b-reuse0"},
+                {"stream", {{"index", 0}, {"id", "reused0"},
+                            {"url", "synthetic://?w=64&h=48&fps=20"}}},
+            });
+            CHECK(wait_until([&] { return !cap.reply_for("m1b-reuse0").is_null(); }, 2000));
+            CHECK(cap.reply_for("m1b-reuse0").value("ok", false));
+            rt.stop();
+            w.stop();
+        }
+
+        // M2: cancelling an in-flight slow open() via remove wakes active_source
+        // immediately via close() and prevents registration.
+        {
+            struct CancelProbe {
+                std::mutex mu;
+                std::condition_variable cv;
+                bool in_open = false;
+                bool closed = false;
+                std::atomic<int> close_calls{0};
+            };
+            class CancelSource final : public FrameSource {
+            public:
+                explicit CancelSource(std::shared_ptr<CancelProbe> p) : p_(std::move(p)) {}
+                bool open(std::string& err) override {
+                    std::unique_lock<std::mutex> lk(p_->mu);
+                    p_->in_open = true;
+                    p_->cv.notify_all();
+                    if (p_->cv.wait_for(lk, std::chrono::milliseconds(3000),
+                                        [&] { return p_->closed; })) {
+                        err = "cancelled";
+                        return false;
+                    }
+                    return true;
+                }
+                int read(FrameBuf&, int) override { return 0; }
+                void close() override {
+                    ++p_->close_calls;
+                    {
+                        std::lock_guard<std::mutex> lk(p_->mu);
+                        p_->closed = true;
+                    }
+                    p_->cv.notify_all();
+                }
+                const char* decode_path() const override { return "cancel_probe"; }
+            private:
+                std::shared_ptr<CancelProbe> p_;
+            };
+            class CancelBackend final : public Backend {
+            public:
+                explicit CancelBackend(std::shared_ptr<CancelProbe> p) : p_(std::move(p)) {
+                    std::string e;
+                    delegate_ = create_backend("synthetic", "{}", e);
+                }
+                const char* name() const override { return "cancel_probe"; }
+                Caps caps() const override { return delegate_->caps(); }
+                std::pair<int, int> model_hw() const override { return delegate_->model_hw(); }
+                std::string model_sha256() const override { return "cancel_probe"; }
+                std::unique_ptr<FrameSource> create_source(const StreamSpec&, std::string&) override {
+                    return std::make_unique<CancelSource>(p_);
+                }
+                std::unique_ptr<InferenceContext> create_context(int i, std::string& e) override {
+                    return delegate_->create_context(i, e);
+                }
+            private:
+                std::shared_ptr<CancelProbe> p_;
+                std::unique_ptr<Backend> delegate_;
+            };
+
+            auto cp = std::make_shared<CancelProbe>();
+            Writer w;
+            Capture cap;
+            cap.install(w);
+            RuntimeConfig cfg;
+            cfg.backend_name = "cancel_probe";
+            cfg.open_timeout_s = 5.0;
+            Runtime rt(std::make_unique<CancelBackend>(cp), cfg, w);
+            std::string err;
+            CHECK(rt.start(err));
+            rt.handle_line(Json{
+                {"op", "add"}, {"req", "m2-slow-add"},
+                {"stream", {{"index", 0}, {"id", "c0"}, {"url", "probe://c0"}}},
+            });
+            {
+                std::unique_lock<std::mutex> lk(cp->mu);
+                CHECK(cp->cv.wait_for(lk, std::chrono::milliseconds(1500),
+                                      [&] { return cp->in_open; }));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            rt.handle_line(Json{{"op", "remove"}, {"req", "m2-cancel"}, {"stream_index", 0}});
+            CHECK(wait_until([&] {
+                return !cap.reply_for("m2-slow-add").is_null() &&
+                       !cap.reply_for("m2-cancel").is_null();
+            }, 1500));
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            CHECK(dt_ms < 500);
+            CHECK(cap.reply_for("m2-cancel").value("ok", false));
+            CHECK(!cap.reply_for("m2-slow-add").value("ok", true));
+            CHECK(cp->close_calls.load() >= 1);
+            CHECK(rt.stream(0) == nullptr);
+            rt.stop();
+            w.stop();
+        }
+        std::printf("non-blocking op_remove + slow open cancel: OK\n");
     }
 
     (void)fixtures;

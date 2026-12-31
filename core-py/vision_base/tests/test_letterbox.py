@@ -15,16 +15,36 @@ from vision_base.types import Detection, LetterboxGeom
 
 FIXTURE = pathlib.Path(__file__).resolve().parents[3] / "contracts" / "fixtures" / "vb" / "letterbox_cases.json"
 
-# Crop cases exercise the native crop path only; vision_base.letterbox.fit()
-# has no crop argument.
-CASES = [c for c in json.loads(FIXTURE.read_text())["cases"] if "crop" not in c]
+CASES = json.loads(FIXTURE.read_text())["cases"]
+
+
+def _case_geom(case: dict) -> LetterboxGeom:
+    src_w, src_h = case["src"]
+    model_w, model_h = case["model"]
+    if "crop" not in case:
+        return fit(src_w, src_h, model_w, model_h, case["align"])
+    x0, y0, cw, ch = case["crop_px"]
+    local = fit(cw, ch, model_w, model_h, case["align"])
+    geom = LetterboxGeom(
+        src_w=src_w,
+        src_h=src_h,
+        model_w=model_w,
+        model_h=model_h,
+        scale=local.scale,
+        pad_x=local.pad_x - x0 * local.scale,
+        pad_y=local.pad_y - y0 * local.scale,
+        align=local.align,
+    )
+    if "geom" in case:
+        assert abs(geom.scale - case["geom"]["scale"]) <= 1e-6
+        assert abs(geom.pad_x - case["geom"]["pad_x"]) <= 1e-5
+        assert abs(geom.pad_y - case["geom"]["pad_y"]) <= 1e-5
+    return geom
 
 
 def test_fixture_expectations():
     for case in CASES:
-        src_w, src_h = case["src"]
-        model_w, model_h = case["model"]
-        geom = fit(src_w, src_h, model_w, model_h, case["align"])
+        geom = _case_geom(case)
         for pt in case["points"]:
             sx, sy = to_source_norm(geom, *pt["model"])
             assert abs(sx - pt["expect"][0]) <= 1e-6, (case, pt, sx)
@@ -34,9 +54,7 @@ def test_fixture_expectations():
 def test_roundtrip_100_random_points():
     rng = random.Random(0)
     for case in CASES:
-        src_w, src_h = case["src"]
-        model_w, model_h = case["model"]
-        geom = fit(src_w, src_h, model_w, model_h, case["align"])
+        geom = _case_geom(case)
         for _ in range(100):
             mx = rng.random()
             my = rng.random()
@@ -50,7 +68,7 @@ def test_center_matches_retail_letterbox_correction():
     from retail_core.payload import letterbox_correction
 
     for case in CASES:
-        if case["align"] != "center":
+        if case["align"] != "center" or "crop" in case:
             continue
         src_w, src_h = case["src"]
         model_w, model_h = case["model"]

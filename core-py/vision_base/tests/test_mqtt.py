@@ -381,6 +381,94 @@ def test_real_broker_basic():
         c.close()
 
 
+@needs_broker
+@pytest.mark.broker
+def test_real_broker_control_disabled_blocks_anonymous_writes(tmp_path):
+    """B3 real Mosquitto E2E: control_enabled=false keeps retained status +
+    LWT + frame results, while anonymous writes to cmd/control produce zero
+    acks and zero stream/threshold mutations."""
+    import json
+    import socket
+    import sys
+    from vision_base.config import load
+    from vision_base.supervisor import Supervisor
+
+    host, port_s = VB_TEST_BROKER.rsplit(":", 1)
+    port = int(port_s)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    health_port = s.getsockname()[1]
+    s.close()
+
+    device = f"vb-ctloff-{int(time.time() * 1000) % 1000000}"
+    root = f"site/vision/{device}"
+    fake_rt = os.path.join(os.path.dirname(__file__), "fake_runtime.py")
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({
+        "schema": "vb.config/1",
+        "device_id": device,
+        "backend": {"name": "fake", "model_path": "/tmp/fake.onnx",
+                    "input_size": [320, 320]},
+        "runtime": {"workers": 1, "max_streams_per_worker": 0,
+                    "restart_backoff_s": 0.5, "open_timeout_s": 5.0},
+        "native": {"binary": sys.executable, "hello_timeout_s": 10.0},
+        "state_dir": str(tmp_path / "state"),
+        "mqtt": {"host": host, "port": port, "topic_root": root,
+                 "status_interval_s": 1.0, "control_enabled": False},
+        "health": {"host": "127.0.0.1", "port": health_port},
+        "app": {"module": "vision_base.hooks:EchoApp",
+                "options": {"publish_hz": 5.0}},
+        "streams": [{"stream_id": "cam-0", "url": "fake://0",
+                     "score_threshold": 0.4}],
+    }), encoding="utf-8")
+
+    cfg = load(str(cfg_path))
+    sup = Supervisor(cfg, runtime_argv=[sys.executable, fake_rt, "--ipc-fd", "{fd}"])
+    obs = MqttClient(host, port, f"{device}-obs")
+    seen: list[tuple[str, bytes, bool]] = []
+    try:
+        assert obs.connect(timeout_s=5.0)
+        obs.subscribe(f"{root}/#", 1, lambda t, p, r: seen.append((t, p, r)))
+        time.sleep(0.3)
+        sup.start()
+
+        wait_until(
+            lambda: any(t == f"{root}/status"
+                        and json.loads(p).get("online") is True
+                        for t, p, _ in list(seen)),
+            timeout_s=15.0, msg="online status on real broker")
+        wait_until(
+            lambda: any(t == f"{root}/results/cam-0" for t, _, _ in list(seen)),
+            timeout_s=15.0, msg="frame result on real broker")
+
+        assert sup._control is not None
+        assert sup._control.will is not None
+        assert sup._control.will.topic == f"{root}/status"
+        assert json.loads(sup._control.will.payload)["online"] is False
+        assert sup._control._subs == []
+
+        for req_id, cmd, params in (
+            ("anon-add", "add_stream", {"stream_id": "cam-evil", "url": "fake://evil"}),
+            ("anon-rm", "remove_stream", {"stream_id": "cam-0"}),
+            ("anon-thr", "set_threshold", {"stream_id": "cam-0", "score_threshold": 0.9}),
+        ):
+            payload = json.dumps({
+                "schema": "vb.command/1", "device_id": device,
+                "request_id": req_id, "command": cmd, "params": params,
+            }).encode("utf-8")
+            assert obs.publish(f"{root}/cmd/control", payload, qos=1) is True
+
+        time.sleep(1.5)
+        acks = [p for t, p, _ in list(seen) if t == f"{root}/cmd/ack"]
+        assert acks == [], f"unexpected cmd/ack while control_enabled=false: {acks}"
+        streams = [s for h in sup.shards for s in h.streams]
+        assert [s["stream_id"] for s in streams] == ["cam-0"]
+        assert streams[0]["score_threshold"] == 0.4
+    finally:
+        sup.stop()
+        obs.close()
+
+
 def test_publish_worker_offline_keeps_head_and_order():
     """Review item 9: while offline the head is retried, never dropped, and
     re-sent in order once the session is back; the backoff still grows.

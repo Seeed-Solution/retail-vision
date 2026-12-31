@@ -226,13 +226,13 @@ def test_stage2_analyzers_are_accepted_at_load(tmp_path, name):
 
 
 def test_builtin_analyzers_match_native_create_analyzer():
-    from vision_base.config import BUILTIN_ANALYZERS
+    from vision_base.config import BUILTIN_ANALYZERS, STREAM_SPECIAL_ANALYZERS
     src = (FIXTURES.parents[2] / "core-cpp/vb/src/analyzers/plugin_loader.cpp")
     import re
     body = src.read_text().split("create_analyzer(", 1)[1].split("\n}", 1)[0]
     native = set(re.findall(r'name == "([a-z_]+)"', body))
-    # "stage2" is a recognizer handled by the runtime, not by create_analyzer().
-    assert native | {"stage2"} == set(BUILTIN_ANALYZERS)
+    assert native == set(BUILTIN_ANALYZERS)
+    assert STREAM_SPECIAL_ANALYZERS == frozenset({"stage2"})
 
 
 @pytest.mark.parametrize("section,key,value,expected", [
@@ -253,6 +253,7 @@ def test_unsupported_non_default_value_is_rejected(tmp_path, section, key, value
 @pytest.mark.parametrize("backend,align,ok", [
     ("cpu", "top_left", True), ("rknn", "top_left", True),
     ("trt", "top_left", True), ("trt", "center", True),
+    ("synthetic", "top_left", True), ("synthetic", "center", True),
     ("hailo", "center", True), ("hailo", "top_left", False)])
 def test_align_support_depends_on_backend(tmp_path, backend, align, ok):
     raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
@@ -440,3 +441,27 @@ def test_backend_input_absent_is_fine(tmp_path):
     """It is optional: the backend falls back to the decoder family."""
     from vision_base.config import load
     load(str(_write_with_input(tmp_path, {}, drop=True)))
+
+
+def test_mqtt_control_enabled_default_and_validation(tmp_path):
+    from vision_base.config import load, ConfigError
+    base = json.loads(FULL_FIXTURE.read_text(encoding="utf-8"))
+    base["mqtt"].pop("control_enabled", None)
+    p = tmp_path / "default.json"
+    p.write_text(json.dumps(base), encoding="utf-8")
+    assert load(str(p)).mqtt["control_enabled"] is True
+
+    for valid in (True, False):
+        cfg = json.loads(FULL_FIXTURE.read_text(encoding="utf-8"))
+        cfg["mqtt"]["control_enabled"] = valid
+        pv = tmp_path / f"valid_{valid}.json"
+        pv.write_text(json.dumps(cfg), encoding="utf-8")
+        assert load(str(pv)).mqtt["control_enabled"] is valid
+
+    for bad in (0, 1, "false", "true", None, []):
+        cfg = json.loads(FULL_FIXTURE.read_text(encoding="utf-8"))
+        cfg["mqtt"]["control_enabled"] = bad
+        pb = tmp_path / f"bad_{type(bad).__name__}_{bad}.json"
+        pb.write_text(json.dumps(cfg), encoding="utf-8")
+        with pytest.raises(ConfigError, match="mqtt.control_enabled"):
+            load(str(pb))

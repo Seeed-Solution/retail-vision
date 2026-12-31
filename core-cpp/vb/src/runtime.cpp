@@ -189,42 +189,84 @@ std::string py_repr(const Json& v) {
     return json_dump(v);
 }
 
-// cpu, rknn and trt letterbox either way; the remaining backends (hailo,
-// synthetic) are fixed to center. Mirrors TOP_LEFT_BACKENDS in
-// vision_base/config.py.
+// cpu, rknn, trt and synthetic letterbox either way; hailo is fixed to center.
+// Mirrors TOP_LEFT_BACKENDS in vision_base/config.py.
 bool align_supported(const std::string& backend, const std::string& align) {
     return align == "center" ||
            (align == "top_left" &&
-            (backend == "cpu" || backend == "rknn" || backend == "trt"));
+            (backend == "cpu" || backend == "rknn" || backend == "trt" ||
+             backend == "synthetic"));
 }
 
 bool check_supported_values(const Json& j, std::string& err) {
     const Json& backend = j.at("backend");
     if (backend.is_object()) {
-        auto al = backend.find("align");
         const std::string name = json_get_str(backend, "name");
-        if (al != backend.end() && !al->is_null() &&
-            !(al->is_string() && align_supported(name, al->get<std::string>()))) {
-            err = "backend.align: " + py_repr(*al) + " is not supported by backend " +
-                  py_repr(name);
-            return false;
+        auto al = backend.find("align");
+        if (al != backend.end()) {
+            if (!al->is_string()) {
+                err = "backend.align: must be 'center' or 'top_left'";
+                return false;
+            }
+            const std::string align = al->get<std::string>();
+            if (align != "center" && align != "top_left") {
+                err = "backend.align: must be 'center' or 'top_left'";
+                return false;
+            }
+            if (!align_supported(name, align)) {
+                err = "backend.align: " + py_repr(*al) +
+                      " is not supported by backend " + py_repr(name);
+                return false;
+            }
         }
         auto nms = backend.find("nms_threshold");
-        if (nms != backend.end() && !nms->is_null() &&
-            !(nms->is_number() && nms->get<double>() == 0.45)) {
-            err = "backend.nms_threshold: " + py_repr(*nms) +
-                  " is not supported by this vb-runtime (only 0.45)";
-            return false;
+        if (nms != backend.end()) {
+            if (!nms->is_number()) {
+                err = "backend.nms_threshold: must be a number";
+                return false;
+            }
+            if (nms->get<double>() != 0.45) {
+                err = "backend.nms_threshold: " + py_repr(*nms) +
+                      " is not supported by this vb-runtime (only 0.45)";
+                return false;
+            }
+        }
+        auto dec = backend.find("decoder");
+        if (dec != backend.end() && !dec->is_null()) {
+            if (!dec->is_object()) {
+                err = "backend.decoder: must be an object";
+                return false;
+            }
+            static const char* const kKnownDecoderKeys[] = {
+                "type", "num_classes", "reg_max", "strides",
+                "keypoints", "top_k", "softmax", "grid_center_activation",
+                "class_groups",
+            };
+            for (auto it = dec->begin(); it != dec->end(); ++it) {
+                bool known = false;
+                for (const char* k : kKnownDecoderKeys) {
+                    if (it.key() == k) { known = true; break; }
+                }
+                if (!known) {
+                    err = "backend.decoder." + it.key() + ": unknown decoder key";
+                    return false;
+                }
+            }
         }
     }
     auto native = j.find("native");
     if (native != j.end() && native->is_object()) {
         auto q = native->find("jpeg_quality");
-        if (q != native->end() && !q->is_null() &&
-            !(q->is_number() && q->get<double>() == 85.0)) {
-            err = "native.jpeg_quality: " + py_repr(*q) +
-                  " is not supported by this vb-runtime (only 85)";
-            return false;
+        if (q != native->end()) {
+            if (!q->is_number_integer()) {
+                err = "native.jpeg_quality: must be an integer";
+                return false;
+            }
+            if (q->get<long long>() != 85) {
+                err = "native.jpeg_quality: " + py_repr(*q) +
+                      " is not supported by this vb-runtime (only 85)";
+                return false;
+            }
         }
     }
     return true;
@@ -524,13 +566,19 @@ void Runtime::stop() {
     // for them forever.
     writer_.request_stop();
     std::vector<std::shared_ptr<AddRequest>> cancelled_adds;
+    std::vector<std::shared_ptr<FrameSource>> active_add_sources;
     {
         std::lock_guard<std::mutex> lk(add_mu_);
         add_stopping_ = true;
         for (auto& r : add_queue_) { r->cancelled = true; cancelled_adds.push_back(r); }
         add_queue_.clear();
-        for (auto& kv : opening_) kv.second->cancelled = true;
+        for (auto& kv : opening_) {
+            kv.second->cancelled = true;
+            if (kv.second->active_source)
+                active_add_sources.push_back(kv.second->active_source);
+        }
     }
+    for (const auto& src : active_add_sources) src->close();
     for (const auto& r : cancelled_adds) reply(r->req, false, Json(), "add cancelled by stop");
     add_cv_.notify_all();
     if (add_thread_.joinable()) add_thread_.join();
@@ -544,8 +592,9 @@ void Runtime::stop() {
     if (image_thread_.joinable()) image_thread_.join();
     image_stage2_.reset();
     if (pool_) pool_->stop();
-    // Stop source threads: mark removing, join, then drop the streams.
+    // Stop source threads: mark removing, wake active sources, join, then drop.
     std::vector<std::pair<uint32_t, std::thread>> threads;
+    std::vector<std::shared_ptr<FrameSource>> active_stream_sources;
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
         threads = std::move(source_threads_);
@@ -553,9 +602,16 @@ void Runtime::stop() {
         for (auto& kv : streams_) {
             // atomic: no frame lock, so a long frame cannot delay shutdown
             kv.second->removing = true;
+            kv.second->stop_source = true;
             kv.second->holder_cv.notify_all();
+            {
+                std::lock_guard<std::mutex> rlk(kv.second->remove_mu);
+            }
+            kv.second->remove_cv.notify_all();
+            if (kv.second->source) active_stream_sources.push_back(kv.second->source);
         }
     }
+    for (const auto& src : active_stream_sources) src->close();
     for (auto& t : threads)
         if (t.second.joinable()) t.second.join();
     if (stats_thread_.joinable()) stats_thread_.join();
@@ -1067,8 +1123,24 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
             return nullptr;
         }
     }
-    auto src = backend_->create_source(spec, err);
+    std::shared_ptr<FrameSource> src(backend_->create_source(spec, err).release());
     if (!src) return nullptr;
+    {
+        std::lock_guard<std::mutex> alk(add_mu_);
+        if (request->cancelled || stopping_) {
+            err = request->cancelled ? "add cancelled" : "runtime stopping";
+            return nullptr;
+        }
+        request->active_source = src;
+    }
+    struct ClearActiveSource {
+        std::mutex& mu;
+        const std::shared_ptr<AddRequest>& req;
+        ~ClearActiveSource() {
+            std::lock_guard<std::mutex> lk(mu);
+            req->active_source.reset();
+        }
+    } clear_active{add_mu_, request};
 
     auto s = std::make_shared<StreamState>();
     s->index = spec.index;
@@ -1140,13 +1212,57 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
     // Open the source (add-phase deadline: open_timeout_s), §6.3/§6.5.2.
     double deadline = now_s() + cfg_.open_timeout_s;
     for (;;) {
-        if (src->open(err)) break;
-        if (stopping_ || now_s() >= deadline) {
-            // §6.3: an add-phase open timeout is reported only through the
-            // add reply (ok:false); no stream_state "error" record.
+        if (request->cancelled || stopping_) {
+            err = request->cancelled ? "add cancelled" : "runtime stopping";
             return nullptr;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (now_s() >= deadline) {
+            if (err.empty()) err = "open timeout";
+            return nullptr;
+        }
+        std::string open_err;
+        if (src->open(open_err)) {
+            if (request->cancelled || stopping_) {
+                err = request->cancelled ? "add cancelled" : "runtime stopping";
+                src->close();
+                return nullptr;
+            }
+            if (now_s() >= deadline) {
+                err = "open timeout";
+                src->close();
+                return nullptr;
+            }
+            // R4-m1: clear any transient open error from an earlier retry so it
+            // cannot mask a subsequent ROI handshake timeout.
+            err.clear();
+            break;
+        }
+        err = open_err;
+        if (request->cancelled || stopping_) {
+            err = request->cancelled ? "add cancelled" : "runtime stopping";
+            return nullptr;
+        }
+        const double rem_s = deadline - now_s();
+        if (rem_s <= 0.0) {
+            if (err.empty()) err = "open timeout";
+            return nullptr;
+        }
+        const double sleep_s = std::min(0.1, rem_s);
+        bool woke_cancel = false;
+        {
+            std::unique_lock<std::mutex> lk(add_mu_);
+            woke_cancel = add_cv_.wait_for(lk, std::chrono::duration<double>(sleep_s), [&] {
+                return request->cancelled.load() || stopping_.load();
+            });
+        }
+        if (woke_cancel || request->cancelled || stopping_) {
+            err = request->cancelled ? "add cancelled" : "runtime stopping";
+            return nullptr;
+        }
+        if (sleep_s >= rem_s || now_s() >= deadline) {
+            if (err.empty()) err = "open timeout";
+            return nullptr;
+        }
     }
 
     // Source open/read/crop are deliberately outside streams_mu_: an add
@@ -1158,7 +1274,18 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
         bool got = false;
         while (!request->cancelled && !stopping_ && now_s() < first_deadline) {
             int rr = src->read(*first, 100);
-            if (rr == 1) { got = true; break; }
+            if (request->cancelled || stopping_) {
+                err = request->cancelled ? "add cancelled" : "runtime stopping";
+                break;
+            }
+            if (rr == 1) {
+                if (now_s() > first_deadline) {
+                    err = "roi handshake timeout";
+                    break;
+                }
+                got = true;
+                break;
+            }
             if (rr < 0) { err = "source read failed during roi handshake"; break; }
         }
         if (!got) {
@@ -1188,9 +1315,10 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
             streams_.count(spec.index)) {
             err = request->cancelled ? "add cancelled" : "runtime stopping or reservation lost";
         } else {
+            s->source = src;
             streams_[spec.index] = s;
             source_threads_.emplace_back(spec.index,
-                                         std::thread([this, s, src = std::move(src), first = std::move(first)]() mutable {
+                                         std::thread([this, s, src, first = std::move(first)]() mutable {
                                              source_thread(s, std::move(src), std::move(first));
                                          }));
             registered = true;
@@ -1201,13 +1329,13 @@ std::shared_ptr<StreamState> Runtime::add_stream_locked(const StreamSpec& spec,
 }
 
 void Runtime::source_thread(std::shared_ptr<StreamState> s,
-                            std::unique_ptr<FrameSource> src,
+                            std::shared_ptr<FrameSource> src,
                             std::optional<FrameBuf> first) {
     FrameBuf f;
     for (;;) {
-        if (stopping_) break;
-        if (s->removing) break;
+        if (stopping_ || s->stop_source) break;
         int r = first.has_value() ? 1 : src->read(f, 100);
+        if (stopping_ || s->stop_source) break;
         if (first.has_value()) { f = std::move(*first); first.reset(); }
         if (r == 1) {
             f.stream_index = s->index;
@@ -1242,6 +1370,7 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
             continue;
         } else {
             // Lost stream: reconnecting, retry after reconnect_delay_s.
+            if (stopping_ || s->stop_source) break;
             s->got_first_frame = false;
             s->metrics.record_state("reconnecting", "read failed");
             Json j;
@@ -1251,14 +1380,25 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
             j["error"] = "read failed";
             push_reply_record(j);
             src->close();
-            double until = now_s() + cfg_.reconnect_delay_s;
-            while (!stopping_ && now_s() < until)
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (cfg_.reconnect_delay_s > 0.0) {
+                std::unique_lock<std::mutex> rlk(s->remove_mu);
+                s->remove_cv.wait_for(
+                    rlk, std::chrono::duration<double>(cfg_.reconnect_delay_s),
+                    [&] { return stopping_.load() || s->stop_source.load(); });
+            }
             std::string err;
-            while (!stopping_) {
-                if (s->removing) return;
-                if (src->open(err)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            while (!stopping_ && !s->stop_source) {
+                if (src->open(err)) {
+                    if (stopping_ || s->stop_source) {
+                        src->close();
+                        return;
+                    }
+                    break;
+                }
+                std::unique_lock<std::mutex> rlk(s->remove_mu);
+                s->remove_cv.wait_for(
+                    rlk, std::chrono::milliseconds(200),
+                    [&] { return stopping_.load() || s->stop_source.load(); });
             }
         }
     }
@@ -1274,6 +1414,7 @@ void Runtime::op_remove(const Json& line) {
     }
     std::shared_ptr<StreamState> s;
     std::shared_ptr<AddRequest> pending;
+    std::shared_ptr<FrameSource> pending_src;
     {
         // Keep the reservation lookup and stream lookup in one lock order so
         // remove cannot observe a gap and race an index reuse.
@@ -1285,12 +1426,15 @@ void Runtime::op_remove(const Json& line) {
             if (ai != opening_.end()) {
                 pending = ai->second;
                 pending->cancelled = true;
+                pending_src = pending->active_source;
                 opening_.erase(ai);
             }
         } else {
             s = it->second;
         }
     }
+    if (pending_src) pending_src->close();
+    if (pending) add_cv_.notify_all();
     if (pending || !s) {
         if (pending) {
             Json applied; applied["stream_index"] = idx;
@@ -1334,7 +1478,11 @@ void Runtime::op_remove(const Json& line) {
               "remove timeout: stream " + std::to_string(idx) + " still busy");
         return;
     }
-    // 3) Detach the stream and join its source thread.
+    // 3) Commit removal: mark stop_source irreversibly only now that !busy is
+    //    confirmed, keep streams_[idx] occupied while closing the source and
+    //    joining its thread outside streams_mu_, then erase by identity.
+    std::shared_ptr<FrameSource> active_src;
+    std::thread src_thread;
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
         auto it = streams_.find(idx);
@@ -1342,13 +1490,27 @@ void Runtime::op_remove(const Json& line) {
             reply(req, false, Json(), "no stream " + std::to_string(idx));
             return;
         }
-        streams_.erase(it);
+        s->stop_source = true;
+        active_src = s->source;
         for (auto tt = source_threads_.begin(); tt != source_threads_.end(); ++tt) {
             if (tt->first == idx) {
-                if (tt->second.joinable()) tt->second.join();
+                src_thread = std::move(tt->second);
                 source_threads_.erase(tt);
                 break;
             }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(s->remove_mu);
+    }
+    s->remove_cv.notify_all();
+    if (active_src) active_src->close();
+    if (src_thread.joinable()) src_thread.join();
+    {
+        std::lock_guard<std::mutex> lk(streams_mu_);
+        auto it = streams_.find(idx);
+        if (it != streams_.end() && it->second == s) {
+            streams_.erase(it);
         }
     }
     emit_stream_state(s, "stopped", "");

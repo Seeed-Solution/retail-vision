@@ -896,6 +896,10 @@
        "default": "",
        "type": "string"
       },
+      "control_enabled": {
+       "default": true,
+       "type": "boolean"
+      },
       "host": {
        "minLength": 1,
        "type": "string"

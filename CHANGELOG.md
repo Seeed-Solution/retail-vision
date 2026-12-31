@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### vision-base
+
+- **`vb::Analyzer` vtable layout (`core-cpp/vb/include/vb/analyzer.h`)**:
+  moved `set_stage2_available()` and `text_vote_dedup_count()` after
+  `state_json()` so existing vtable slot offsets are preserved; any C++
+  consumers compiled against the intermediate layout must be recompiled.
+- Native config validation now rejects unknown `backend.decoder.*` keys,
+  explicit `null` values for `align`/`nms_threshold`/`jpeg_quality`, and
+  non-integer `jpeg_quality` (e.g. `85.0`).
+- `Runtime::add_stream_locked` enforces `open_timeout_s` before and after
+  `open()` with bounded backoff, clears transient `open()` errors upon
+  success before ROI handshake, and wakes in-flight sources on stop/remove.
+- Added `tools/check_zero_skip.py` (exact-line exemptions, case-insensitive
+  whole-word skip scanner) and wired it into CI.
+- Added `mqtt.control_enabled` (boolean, default `true`) in `vb.config/1`:
+  when `false`, the supervisor keeps the control session, LWT, and `status`
+  publishing, but never subscribes to `cmd/control` (including across
+  reconnects) and never runs `_cmd_loop`.
+- TensorRT engine loading (`trt_runner.cpp`) safely strips Ultralytics 4-byte
+  little-endian JSON metadata headers via `trt_plan_header.h` (rejecting raw
+  NUL bytes inside the declared span, with raw plan fallback and preserved
+  whole-file `model_sha256`).
+- `Runtime::op_remove` splits two-phase removal (`removing` pauses new pool
+  claims while keeping `source_thread` alive so a 2 s busy timeout resumes
+  streaming cleanly; irreversible `stop_source` is set only after `!busy` is
+  confirmed), detaches/closes/joins outside `streams_mu_` while keeping the
+  index occupied until teardown completes; `HailoSource` factory preflights
+  without entering `PLAYING`; `test_out` verifies `RETAIN=1` and `QoS=1` on
+  initial and reconnect `R/status` publishes.
+- Signal shutdown (`main.py` / `supervisor.py`) uses lock-free
+  `Supervisor.request_stop()` with idempotent `finally: sup.stop()` cleanup
+  and non-overlapping watchdog shard reclamation (`_reclaim_until_exited`).
+
 ### retail_core 0.2.1
 
 - **`retail_core.native.NativeVideoSource`**: newest frame at the original

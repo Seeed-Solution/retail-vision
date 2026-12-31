@@ -425,6 +425,39 @@ static void test_backend_batch_config() {
     CHECK(!err.empty());
 }
 
+#ifdef VB_WITH_GST
+static void test_hailo_source_factory_is_lazy() {
+    std::string err;
+    auto backend = create_backend("hailo", R"({"model_path":"stub.hef"})", err);
+    CHECK(backend != nullptr);
+
+    // Invalid URL rejected at factory preflight time.
+    StreamSpec bad;
+    bad.index = 0;
+    bad.id = "bad";
+    bad.url = "rtsp://cam/stream ! fakesink";
+    err.clear();
+    CHECK(backend->create_source(bad, err) == nullptr);
+    CHECK(!err.empty());
+
+    // Valid test:// source succeeds preflight WITHOUT entering PLAYING:
+    // read() before open() must fail immediately; after open(), frames flow.
+    StreamSpec ok;
+    ok.index = 0;
+    ok.id = "ok";
+    ok.url = "test://";
+    err.clear();
+    auto src = backend->create_source(ok, err);
+    CHECK(src != nullptr);
+    FrameBuf fb;
+    CHECK(src->read(fb, 100) == -1);
+    CHECK(src->open(err));
+    CHECK(src->read(fb, 2000) == 1);
+    CHECK(fb.w == 640 && fb.h == 640);
+    src->close();
+}
+#endif
+
 int main() {
     test_batch_policy();
     test_frame_batcher();
@@ -432,6 +465,9 @@ int main() {
     test_runtime_config();
     test_stub_backend_end_to_end();
     test_backend_batch_config();
+#ifdef VB_WITH_GST
+    test_hailo_source_factory_is_lazy();
+#endif
     std::printf("test_hailo_backend: all checks passed\n");
     return 0;
 }

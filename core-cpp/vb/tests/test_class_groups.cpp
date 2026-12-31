@@ -133,6 +133,132 @@ void test_bad_config() {
     CHECK(make_decoder(R"({"type":"classify","class_groups":[[0,1]]})", err) == nullptr);
     CHECK_STREQ(err, "decoder: class_groups only applies to detection decoders");
     CHECK(make_decoder(R"({"type":"yolox","class_groups":[]})", err) != nullptr);
+    CHECK(make_decoder(R"({"type":"yolox","unknown_knob":1})", err) == nullptr);
+    CHECK_STREQ(err, "backend.decoder.unknown_knob: unknown decoder key");
+}
+
+// R1 m01: ungrouped class 0, multiple disjoint groups, class_aware=false,
+// tie-score stability, and yolo_pose (end-to-end + split) keypoint compaction.
+void test_edge_cases_and_pose() {
+    // 1) Ungrouped class 0 must not collide with group index 0; multiple disjoint
+    //    groups suppress within each group only, never across groups.
+    {
+        const ClassGroups groups{{2, 5, 7}, {1, 3}};
+        std::vector<Detection> dets{
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.90f, 0),  // ungrouped class 0
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.85f, 2),  // group 0 winner
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.70f, 7),  // group 0 suppressed
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.80f, 1),  // group 1 winner
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.60f, 3),  // group 1 suppressed
+        };
+        std::vector<Keypoint> kpts;
+        nms(dets, kpts, 0.45f, true, groups);
+        CHECK(dets.size() == 3);
+        CHECK(dets[0].class_id == 0);
+        CHECK(dets[1].class_id == 2);
+        CHECK(dets[2].class_id == 1);
+    }
+
+    // 2) class_aware=false suppresses across all classes regardless of groups.
+    {
+        const ClassGroups groups{{2, 5, 7}};
+        std::vector<Detection> dets{
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.90f, 0),
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.80f, 2),
+        };
+        std::vector<Keypoint> kpts;
+        nms(dets, kpts, 0.45f, false, groups);
+        CHECK(dets.size() == 1);
+        CHECK(dets[0].class_id == 0);
+    }
+
+    // 3) Equal-score tie stability: stable_sort preserves earlier element.
+    {
+        const ClassGroups groups{{2, 7}};
+        std::vector<Detection> dets{
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.75f, 7),
+            box(0.5f, 0.5f, 0.2f, 0.2f, 0.75f, 2),
+        };
+        std::vector<Keypoint> kpts;
+        nms(dets, kpts, 0.45f, true, groups);
+        CHECK(dets.size() == 1);
+        CHECK(dets[0].class_id == 7);
+    }
+
+    // 4) yolo_pose end-to-end (class 0 fixed) + keypoint slice compaction.
+    {
+        constexpr int K = 2;
+        std::vector<float> rows(2 * (5 + 3 * K), 0.0f);
+        auto set_row = [&](int r, float cx, float cy, float w, float h, float s,
+                           float k0x, float k0y, float k1x, float k1y) {
+            float* p = rows.data() + r * (5 + 3 * K);
+            p[0] = cx; p[1] = cy; p[2] = w; p[3] = h; p[4] = s;
+            p[5] = k0x; p[6] = k0y; p[7] = 0.9f;
+            p[8] = k1x; p[9] = k1y; p[10] = 0.8f;
+        };
+        // Row 0 (lower score) and row 1 (higher score) overlap heavily.
+        set_row(0, 200, 200, 100, 100, 0.6f, 10, 20, 30, 40);
+        set_row(1, 202, 202, 100, 100, 0.9f, 50, 60, 70, 80);
+        TensorView v;
+        v.data = rows.data();
+        v.count = rows.size();
+        v.dims = {2, 5 + 3 * K};
+        std::string err;
+        auto dec = make_decoder(R"({"type":"yolo_pose","keypoints":2,"class_groups":[[0,1]]})", err);
+        CHECK(dec != nullptr);
+        DetectionResult out;
+        CHECK(dec->decode(&v, 1, 400, 400, 0.35f, 0.45f, out, err));
+        CHECK(out.dets.size() == 1);
+        CHECK(out.dets[0].kpt_offset == 0);
+        CHECK(out.dets[0].kpt_count == 2);
+        CHECK(out.kpts.size() == 2);
+        CHECK_NEAR(out.kpts[0].x, 50.0f / 400.0f, 1e-5);
+        CHECK_NEAR(out.kpts[1].y, 80.0f / 400.0f, 1e-5);
+    }
+
+    // 5) yolo_pose split head: two overlapping cells with grouped classes 0 & 1
+    //    suppress to 1 detection and compact keypoints to offset 0.
+    {
+        constexpr int K = 2, rm = 1, H = 1, W = 2, nc = 2;
+        // box [4*rm, H, W]: all 0 -> DFL dist = 0 for all 4 sides -> box [gx+0.5, gy+0.5]
+        // Use rm=2 with bins [0, 10] -> dist ~ 1.0 -> overlapping boxes across cells (0,0) and (1,0).
+        constexpr int rm2 = 2;
+        std::vector<float> box_t(4 * rm2 * H * W, 0.0f);
+        for (int side = 0; side < 4; ++side) {
+            for (int cell = 0; cell < H * W; ++cell) {
+                box_t[(side * rm2 + 1) * (H * W) + cell] = 10.0f;  // dist ~= 1.0 stride
+            }
+        }
+        // cls [nc, H, W]: cell 0 -> class 0 (0.9), cell 1 -> class 1 (0.7)
+        std::vector<float> cls_t(nc * H * W, 0.05f);
+        cls_t[0 * (H * W) + 0] = 0.90f;
+        cls_t[1 * (H * W) + 1] = 0.70f;
+        // kpt [3*K, H, W]: distinct coordinates per cell
+        std::vector<float> kpt_t(3 * K * H * W, 0.0f);
+        kpt_t[0 * (H * W) + 0] = 1.0f;  // cell 0 kpt0 x
+        kpt_t[1 * (H * W) + 0] = 2.0f;  // cell 0 kpt0 y
+        kpt_t[2 * (H * W) + 0] = 5.0f;  // cell 0 kpt0 conf logit
+        kpt_t[0 * (H * W) + 1] = 9.0f;  // cell 1 kpt0 x
+        TensorView tv[3];
+        tv[0].data = box_t.data(); tv[0].count = box_t.size(); tv[0].dims = {4 * rm2, H, W}; tv[0].name = "box";
+        tv[1].data = cls_t.data(); tv[1].count = cls_t.size(); tv[1].dims = {nc, H, W}; tv[1].name = "cls";
+        tv[2].data = kpt_t.data(); tv[2].count = kpt_t.size(); tv[2].dims = {3 * K, H, W}; tv[2].name = "kpt";
+        std::string err;
+        auto dec = make_decoder(
+            R"({"type":"yolo_pose","keypoints":2,"reg_max":2,"strides":[8],"num_classes":2,"class_groups":[[0,1]]})",
+            err);
+        CHECK(dec != nullptr);
+        DetectionResult out;
+        // Model 16x8, stride 8 -> H=1, W=2. Cell 0 box [-4,12], Cell 1 box [4,20] -> IoU = 8/24 = 0.333 > 0.25
+        CHECK(dec->decode(tv, 3, 16, 8, 0.35f, 0.25f, out, err));
+        CHECK(out.dets.size() == 1);
+        CHECK(out.dets[0].class_id == 0);
+        CHECK(out.dets[0].kpt_offset == 0);
+        CHECK(out.dets[0].kpt_count == 2);
+        CHECK(out.kpts.size() == 2);
+        // cell 0 kpt0 x = (2*1 + 0)*8 / 16 = 1.0
+        CHECK_NEAR(out.kpts[0].x, 1.0f, 1e-5);
+    }
 }
 
 }  // namespace
@@ -141,6 +267,7 @@ int main() {
     test_counting();
     test_decoder();
     test_bad_config();
+    test_edge_cases_and_pose();
     std::printf("class_groups OK\n");
     return 0;
 }

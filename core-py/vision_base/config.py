@@ -44,7 +44,8 @@ DEFAULTS: dict = {
                 "class_aware": True, "anchor": "center"},
     "analyzers": {"plugins": []},
     "mqtt": {"port": 1883, "username": "", "password": "", "tls": False,
-             "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30, "status_interval_s": 10},
+             "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30,
+             "status_interval_s": 10, "control_enabled": True},
     # §6.8: /healthz is unauthenticated, so it must not be reachable from the
     # network by default — an explicit host is required to expose it
     # (review item 20; the port number itself is unchanged).
@@ -159,11 +160,14 @@ def merge_plugins(config_plugins, app_plugins, *,
 # every add, which the supervisor retries forever.
 BUILTIN_ANALYZERS = frozenset({
     "line_cross", "zone", "dwell", "speed", "direction", "count_threshold",
-    "pose_angle", "slot_coverage", "temporal_debounce", "stage2", "text_vote",
+    "pose_angle", "slot_coverage", "temporal_debounce", "text_vote",
 })
+# Stream-level analyzer names handled directly by Runtime::add_stream_locked
+# rather than create_analyzer().
+STREAM_SPECIAL_ANALYZERS = frozenset({"stage2"})
 # Backends that also implement top-left letterboxing; others only do center.
 # Mirrors align_supported() in core-cpp/vb/src/runtime.cpp.
-TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn", "trt"})
+TOP_LEFT_BACKENDS = frozenset({"cpu", "rknn", "trt", "synthetic"})
 
 
 def _check_options(options: dict, path: str) -> None:
@@ -199,7 +203,8 @@ def _check_options(options: dict, path: str) -> None:
             name = a.get("name")
             if not isinstance(name, str) or not name:
                 _err(f"{p}.name", "required")
-            if not (name in BUILTIN_ANALYZERS or name.startswith("plugin:")):
+            if not (name in BUILTIN_ANALYZERS or name in STREAM_SPECIAL_ANALYZERS
+                    or name.startswith("plugin:")):
                 _err(f"{p}.name", f"unknown analyzer {name!r}")
             if "config" not in a:
                 _err(f"{p}.config", "required")
@@ -509,6 +514,8 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
 
     _check_num(mqtt["keepalive_s"], "mqtt.keepalive_s", lo=1.0)
     _check_num(mqtt["status_interval_s"], "mqtt.status_interval_s", lo=0.1)
+    if not isinstance(mqtt["control_enabled"], bool):
+        _err("mqtt.control_enabled", "must be a boolean")
     if not partial:
         _require(data, "app", "app")
     app = _merge(DEFAULTS["app"], data.get("app", {}))

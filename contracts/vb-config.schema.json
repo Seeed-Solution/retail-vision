@@ -153,7 +153,8 @@
         "key_file": { "type": "string", "default": "" },
         "keepalive_s": { "type": "number", "minimum": 1, "default": 30 },
         "topic_root": { "type": "string", "minLength": 1 },
-        "status_interval_s": { "type": "number", "minimum": 0, "exclusiveMinimum": 0, "default": 10 }
+        "status_interval_s": { "type": "number", "minimum": 0, "exclusiveMinimum": 0, "default": 10 },
+        "control_enabled": { "type": "boolean", "default": true }
       }
     },
     "health": {

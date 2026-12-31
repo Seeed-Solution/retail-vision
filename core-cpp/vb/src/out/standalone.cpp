@@ -241,37 +241,70 @@ int run_standalone(const StandaloneOpts& opts) {
         std::chrono::system_clock::now().time_since_epoch()).count());
     std::string session_id = std::to_string(session_ms);
 
+    // Pre-populate immutable index -> stream_id map before starting writer so
+    // the writer thread can resolve stream_ids without racing the add loop.
+    for (size_t i = 0; i < streams.size(); ++i) {
+        const Json& sj = streams[i];
+        app.stream_ids[static_cast<uint32_t>(i)] =
+            sj.value("stream_id", std::string("stream-") + std::to_string(i));
+    }
+
+    // Capture async add replies safely: installed before rt.start() and kept
+    // alive past rt.stop() because Runtime::op_add executes on add_worker.
+    struct AddWatch {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::string req;
+        bool ok = false;
+        bool seen = false;
+        std::string err;
+    } watch;
+
     Writer writer;
+    // Start the writer before rt.start() so early one-shot events (e.g.
+    // zone_enter on stream 0 while stream 1 is opening) are never dropped by
+    // Writer::push_event() seeing !running_.
+    writer.start([&](const uint8_t* data, size_t len) {
+        app.on_record(data, len);
+    });
+
     Runtime rt(std::move(backend), rcfg, writer);
     rt.on_frame_rec = nullptr;
-    // Standalone has no control socket, so it watches add replies here. Adds
-    // complete on the runtime's add worker; the callback is installed once,
-    // before start(), because runtime threads read it without a lock.
-    std::mutex reply_mu;
-    std::condition_variable reply_cv;
-    std::map<std::string, bool> add_replies;
-    rt.on_reply_record = [&](const Json& j) {
-        if (j.value("op", std::string()) != "reply") return;
-        std::lock_guard<std::mutex> lk(reply_mu);
-        add_replies[j.value("req", std::string())] = j.value("ok", false);
-        reply_cv.notify_all();
+    rt.on_reply_record = [&watch](const Json& j) {
+        std::lock_guard<std::mutex> lk(watch.mu);
+        if (!watch.req.empty() && j.value("req", std::string()) == watch.req) {
+            watch.seen = true;
+            watch.ok = j.value("ok", false);
+            watch.err = j.value("error", std::string());
+            watch.cv.notify_all();
+        }
     };
     if (!rt.start(err)) {
+        writer.stop();
         std::fprintf(stderr, "start: %s\n", err.c_str());
         return 1;
     }
 
     // Add config streams in order (§6.10.1); analyzers come from
-    // streams[i].options.analyzers. A failed add is logged and skipped.
-    size_t added = 0;
+    // streams[i].options.analyzers. Runtime::add_worker owns per-phase open
+    // and ROI-handshake deadlines and always emits a reply for every op_add;
+    // standalone waits for that terminal reply (or a stop signal) so an
+    // in-flight stream can never be abandoned and later register out of sync
+    // with active_streams.
+    std::map<uint32_t, std::string> active_streams;
+    bool interrupted = false;
     for (size_t i = 0; i < streams.size(); ++i) {
+        if (g_stop != 0) {
+            interrupted = true;
+            break;
+        }
         const Json& sj = streams[i];
         Json add;
         add["op"] = "add";
         add["req"] = "standalone-" + std::to_string(i);
         Json st;
         st["index"] = static_cast<uint32_t>(i);
-        st["id"] = sj.value("stream_id", std::string("stream-") + std::to_string(i));
+        st["id"] = app.stream_ids[static_cast<uint32_t>(i)];
         st["url"] = sj.at("url").get<std::string>();
         st["transport"] = sj.value("transport", std::string("tcp"));
         if (sj.contains("score_threshold")) st["score_threshold"] = sj["score_threshold"];
@@ -281,25 +314,51 @@ int run_standalone(const StandaloneOpts& opts) {
             analyzers = st["options"]["analyzers"];
         add["stream"] = st;
         add["analyzers"] = analyzers;
-        app.stream_ids[static_cast<uint32_t>(i)] = st["id"].get<std::string>();
-        const std::string req = add["req"].get<std::string>();
-        rt.handle_line(add);
-        bool ok = false;
         {
-            std::unique_lock<std::mutex> lk(reply_mu);
-            reply_cv.wait(lk, [&] { return add_replies.count(req) != 0; });
-            ok = add_replies[req];
+            std::lock_guard<std::mutex> lk(watch.mu);
+            watch.req = add["req"].get<std::string>();
+            watch.ok = false;
+            watch.seen = false;
+            watch.err.clear();
         }
-        if (!ok) {
-            std::fprintf(stderr, "standalone: add stream %s failed\n",
-                         st["id"].get<std::string>().c_str());
-            app.stream_ids.erase(static_cast<uint32_t>(i));
+        rt.handle_line(add);
+        bool seen = false;
+        bool ok = false;
+        std::string reply_err;
+        {
+            std::unique_lock<std::mutex> lk(watch.mu);
+            while (!watch.seen && g_stop == 0) {
+                watch.cv.wait_for(lk, std::chrono::milliseconds(50));
+            }
+            seen = watch.seen;
+            ok = watch.ok;
+            reply_err = watch.err;
+            watch.req.clear();
+        }
+        if (g_stop != 0 && !seen) {
+            // Stop signal arrived mid-add: stop the runtime immediately so
+            // add_worker cancels the in-flight request before returning.
+            interrupted = true;
+            break;
+        }
+        if (!seen || !ok) {
+            std::fprintf(stderr, "standalone: add stream %s failed%s%s\n",
+                         st["id"].get<std::string>().c_str(),
+                         reply_err.empty() ? "" : ": ",
+                         reply_err.c_str());
         } else {
-            ++added;
+            active_streams[static_cast<uint32_t>(i)] = st["id"].get<std::string>();
         }
     }
-    if (added == 0) {
+    if (interrupted) {
         rt.stop();
+        writer.stop();
+        if (app.mqtt) app.mqtt->stop();
+        return 0;
+    }
+    if (active_streams.empty()) {
+        rt.stop();
+        writer.stop();
         std::fprintf(stderr, "standalone: no stream could be added\n");
         return 1;
     }
@@ -317,7 +376,7 @@ int run_standalone(const StandaloneOpts& opts) {
                              std::chrono::system_clock::now().time_since_epoch()).count() -
                          session_ms) / 1000.0;
         Json ss = Json::array();
-        for (auto& [index, id] : app.stream_ids) {
+        for (auto& [index, id] : active_streams) {
             auto s = rt.stream(index);
             if (!s) continue;
             Json e = s->metrics.to_json(index);
@@ -335,11 +394,6 @@ int run_standalone(const StandaloneOpts& opts) {
         Json j = status_json(online);
         app.emit("status", json_dump(j), 1, true);
     };
-
-    // Writer output -> standalone records (replaces the IPC socket sink).
-    writer.start([&](const uint8_t* data, size_t len) {
-        app.on_record(data, len);
-    });
 
     double next_status = mono_s() + status_interval;
     while (g_stop == 0) {

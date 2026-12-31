@@ -81,6 +81,14 @@ public:
         : spec_(std::move(spec)), rtsp_(std::move(rtsp)) {}
     ~HailoSource() override { close(); }
 
+    // Validate URL/settings and construct the GStreamer pipeline without
+    // transitioning to PLAYING; Runtime::add_stream_locked manages open()
+    // under active_source and open_timeout_s (M2).
+    bool preflight(std::string& err) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return build_locked(err);
+    }
+
     bool open(std::string& err) override {
         std::lock_guard<std::mutex> lk(mu_);
         if (playing_) return true;
@@ -101,7 +109,7 @@ public:
         GstElement* sink = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!pipeline_ || !sink_) return -1;
+            if (!playing_ || !pipeline_ || !sink_) return -1;
             // Hold a reference across the pull: close() may unref sink_ from
             // another thread while we are blocked in try_pull_sample().
             sink = GST_ELEMENT(gst_object_ref(sink_));
@@ -292,9 +300,9 @@ std::unique_ptr<FrameSource> make_hailo_source(const StreamSpec& s,
     static GstInit init;  // idempotent
     err.clear();
     auto src = std::make_unique<HailoSource>(s, rtsp);
-    // Fail add-time for a rejected url or an unavailable element without
-    // touching the network (same contract as the generic source).
-    if (!src->open(err)) return nullptr;
+    // Preflight only: validate URL/settings and instantiate GStreamer elements
+    // without entering PLAYING; Runtime owns open() under deadline/cancel (M2).
+    if (!src->preflight(err)) return nullptr;
     return src;
 }
 

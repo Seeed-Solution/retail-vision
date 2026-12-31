@@ -57,7 +57,8 @@ def free_port():
 
 def make_config(tmp_path, broker, *, n_streams=5, per_worker=2,
                 backoff=5.0, device="vb-test-01", workers="auto",
-                app_module="vision_base.hooks:EchoApp", plugins=None):
+                app_module="vision_base.hooks:EchoApp", plugins=None,
+                control_enabled=None, app_options=None):
     streams = [{"stream_id": f"cam-{i}", "url": f"fake://{i}"}
                for i in range(n_streams)]
     cfg = {
@@ -76,6 +77,10 @@ def make_config(tmp_path, broker, *, n_streams=5, per_worker=2,
         "app": {"module": app_module},
         "streams": streams,
     }
+    if control_enabled is not None:
+        cfg["mqtt"]["control_enabled"] = control_enabled
+    if app_options is not None:
+        cfg["app"]["options"] = dict(app_options)
     if plugins is not None:
         cfg["analyzers"] = {"plugins": list(plugins)}
     path = tmp_path / "config.json"
@@ -985,3 +990,256 @@ def test_control_queue_is_bounded(tmp_path, broker):
         raw = sup._cmd_q.pop(0)
         sup._cmd_q_bytes -= len(raw)
     assert sup._cmd_q_bytes == (CMD_QUEUE_MAX_MESSAGES - 1) * len(payload)
+
+
+def test_mqtt_control_disabled_no_subscribe_and_reconnect_safe(tmp_path, broker):
+    """B3: mqtt.control_enabled=false keeps control connection, LWT and status
+    publishing, but never subscribes to cmd/control (including across
+    reconnects) and never processes remote write commands."""
+    device = "vb-ctl-off"
+    root = f"site/vision/{device}"
+    cfg = make_config(tmp_path, broker, n_streams=1, per_worker=0, backoff=0.5,
+                      device=device, control_enabled=False)
+    sup = Supervisor(cfg, runtime_argv=FAKE_ARGV)
+    try:
+        sup.start()
+        port = sup.health_port
+        wait_for(lambda: (
+            get_healthz(port)[1]["mqtt"]["control_connected"]
+            and get_healthz(port)[1]["shards"][0]["alive"]
+            and any(m["topic"] == f"{root}/status" and m["retain"]
+                    for m in list(broker.published))
+        ), timeout_s=20, what="control connected, shard alive, status retained")
+
+        # LWT is still configured on the -ctl session
+        ctl_connects = [c for c in broker.connects
+                        if c["client_id"] == f"{device}-ctl"]
+        assert ctl_connects
+        assert ctl_connects[0]["will"] is not None
+        assert ctl_connects[0]["will"]["topic"] == f"{root}/status"
+        assert ctl_connects[0]["will_retain"] is True
+        assert json.loads(ctl_connects[0]["will"]["payload"])["online"] is False
+
+        # Never subscribed to cmd/control
+        assert f"{root}/cmd/control" not in broker.subscribes
+        assert sup._control._subs == []
+
+        # Commands pushed to cmd/control produce zero ack and zero stream change
+        send_command(broker, root, device, "r-blocked", "add_stream",
+                     {"stream_id": "cam-99", "url": "fake://99"})
+        time.sleep(0.5)
+        assert not any(m["topic"] == f"{root}/cmd/ack"
+                       for m in list(broker.published))
+        assert [s["stream_id"] for h in sup.shards for s in h.streams] == ["cam-0"]
+
+        # Drop all connections and wait for -ctl to reconnect: still no subscribe
+        before_ctl = len(ctl_connects)
+        broker.kill_all()
+        wait_for(lambda: (
+            sum(1 for c in list(broker.connects)
+                if c["client_id"] == f"{device}-ctl") > before_ctl
+            and sup._control.connected
+        ), timeout_s=20, what="-ctl reconnect")
+        assert f"{root}/cmd/control" not in broker.subscribes
+        assert sup._control._subs == []
+    finally:
+        sup.stop()
+
+
+def test_request_stop_during_locked_spawn_and_wait_no_deadlock_no_leak(
+        tmp_path, broker, monkeypatch):
+    """M5: lock-free request_stop() called while start() holds _mu during
+    _spawn_shard, or while wait() is blocking, never deadlocks and leaves
+    zero active health port, control session, or residual shard threads."""
+    import socket
+    from vision_base.control import CommandError
+
+    # Case 1: stop requested while start() holds _mu inside _spawn_shard
+    cfg1 = make_config(tmp_path, broker, n_streams=0, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-m5-lock")
+    sup1 = Supervisor(cfg1, runtime_argv=FAKE_ARGV)
+    orig_spawn = sup1._spawn_shard
+
+    def spawn_with_signal(idx, streams):
+        # Simulates SIGTERM firing while main thread holds sup1._mu
+        assert not sup1._mu.acquire(blocking=False), "_mu must be held here"
+        sup1.request_stop()
+        return orig_spawn(idx, streams)
+
+    monkeypatch.setattr(sup1, "_spawn_shard", spawn_with_signal)
+    sup1.start()
+    sup1.stop()  # idempotent second call (mirrors main.py finally: sup.stop())
+    assert sup1._stopping() is True
+    assert sup1._health is None
+    assert sup1._control is None
+    assert "site/vision/vb-m5-lock/cmd/control" not in broker.subscribes
+    for h in sup1.shards:
+        assert h.proc is None or not h.proc.is_alive()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        assert probe.connect_ex(("127.0.0.1", cfg1.health["port"])) != 0
+    with pytest.raises(CommandError, match="stopping"):
+        sup1.ops_add_stream({"stream_id": "cam-late", "url": "fake://late"})
+
+    # Case 2: request_stop() wakes wait() promptly and stop() cleans up cleanly
+    cfg2 = make_config(tmp_path, broker, n_streams=1, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-m5-wait")
+    sup2 = Supervisor(cfg2, runtime_argv=FAKE_ARGV)
+    try:
+        sup2.start()
+        wait_for(lambda: get_healthz(sup2.health_port)[0] == 200,
+                 timeout_s=20, what="m5 supervisor healthy")
+        waiter = threading.Thread(target=sup2.wait, daemon=True)
+        waiter.start()
+        t0 = time.monotonic()
+        sup2.request_stop()
+        waiter.join(timeout=3.0)
+        assert not waiter.is_alive(), "wait() did not wake on request_stop()"
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        sup2.stop()
+        sup2.stop()  # idempotent
+    assert sup2._health is None
+    assert sup2._control is None
+    for h in sup2.shards:
+        assert h.proc is None or not h.proc.is_alive()
+
+
+def test_watchdog_restart_reclaims_before_spawning_replacement(
+        tmp_path, broker, monkeypatch):
+    """Watchdog restart reclaims the previous shard thread/process until it
+    has exited before spawning the replacement, preventing overlap."""
+    cfg = make_config(tmp_path, broker, n_streams=1, per_worker=0, workers=1,
+                      backoff=0.2, device="vb-reclaim")
+    sup = Supervisor(cfg, runtime_argv=FAKE_ARGV)
+    try:
+        sup.start()
+        port = sup.health_port
+        wait_for(lambda: get_healthz(port)[0] == 200 and sup.shards[0].alive,
+                 timeout_s=20, what="initial shard healthy")
+
+        first = sup.shards[0]
+        orig_spawn = sup._spawn_shard
+        checked = []
+
+        def checked_spawn(idx, streams):
+            checked.append(first.proc.is_alive())
+            return orig_spawn(idx, streams)
+
+        monkeypatch.setattr(sup, "_spawn_shard", checked_spawn)
+        first.conn.send({"op": "stop"})
+        wait_for(lambda: (
+            sup.shards[0] is not first
+            and sup.shards[0].alive
+            and sup.shards[0].restarts >= 1
+        ), timeout_s=20, what="replacement shard healthy")
+        assert checked == [False], f"old shard still alive at respawn: {checked}"
+    finally:
+        sup.stop()
+
+
+def test_health_server_stop_before_start_and_thread_start_failure_no_leak_no_hang(
+        tmp_path, broker, monkeypatch):
+    """R5: closing HealthServer before start() or after thread.start() failure
+    immediately releases the bound port without gc.collect() and never hangs
+    in socketserver.shutdown()."""
+    import socket
+    import vision_base.supervisor as sup_mod
+    from vision_base.health import HealthServer
+
+    def _assert_port_immediately_rebindable(port: int) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            assert probe.connect_ex(("127.0.0.1", port)) != 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))
+
+    # Case 1: request_stop() fires after HealthServer binds but before
+    # HealthServer(...) returns to Supervisor.start().
+    cfg1 = make_config(tmp_path, broker, n_streams=0, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-r5-early-stop")
+    cfg1.health = {"host": "127.0.0.1", "port": 0}
+    sup1 = Supervisor(cfg1, runtime_argv=FAKE_ARGV)
+    bound_ports: list[int] = []
+    real_health_cls = HealthServer
+
+    def health_stop_before_return(host, port, snapshot_fn, **kwargs):
+        srv = real_health_cls(host, port, snapshot_fn, **kwargs)
+        bound_ports.append(srv.actual_port)
+        sup1.request_stop()
+        return srv
+
+    monkeypatch.setattr(sup_mod, "HealthServer", health_stop_before_return)
+    try:
+        sup1.start()
+    finally:
+        sup1.stop()
+    assert len(bound_ports) == 1 and bound_ports[0] > 0
+    assert sup1._health is None
+    assert sup1._control is None
+    _assert_port_immediately_rebindable(bound_ports[0])
+    sup1.stop()  # idempotent repeat stop
+
+    # Case 2: HealthServer thread.start() raises RuntimeError("can't start new thread").
+    monkeypatch.setattr(sup_mod, "HealthServer", real_health_cls)
+    cfg2 = make_config(tmp_path, broker, n_streams=0, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-r5-thread-fail")
+    cfg2.health = {"host": "127.0.0.1", "port": 0}
+    sup2 = Supervisor(cfg2, runtime_argv=FAKE_ARGV)
+    bound_ports2: list[int] = []
+
+    def capture_health(host, port, snapshot_fn, **kwargs):
+        srv = real_health_cls(host, port, snapshot_fn, **kwargs)
+        bound_ports2.append(srv.actual_port)
+        return srv
+
+    monkeypatch.setattr(sup_mod, "HealthServer", capture_health)
+    orig_thread_start = threading.Thread.start
+    sentinel = RuntimeError("can't start new thread")
+
+    def fail_health_thread_start(self):
+        if self.name == "vb-healthz":
+            raise sentinel
+        return orig_thread_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_health_thread_start)
+
+    t_stop_elapsed = None
+    with pytest.raises(RuntimeError) as exc_info:
+        try:
+            sup2.start()
+        finally:
+            t0 = time.monotonic()
+            sup2.stop()
+            t_stop_elapsed = time.monotonic() - t0
+    assert exc_info.value is sentinel
+    assert t_stop_elapsed is not None and t_stop_elapsed < 1.0
+    assert len(bound_ports2) == 1 and bound_ports2[0] > 0
+    assert sup2._health is None
+    assert sup2._control is None
+    _assert_port_immediately_rebindable(bound_ports2[0])
+    t0 = time.monotonic()
+    sup2.stop()  # idempotent repeat stop
+    assert time.monotonic() - t0 < 1.0
+
+    # Case 3: direct HealthServer rollback preserves original RuntimeError
+    # even when server_close() itself fails, and unstarted stop() frees port.
+    srv_unstarted = real_health_cls("127.0.0.1", 0, lambda: {"status": "ok"})
+    p3 = srv_unstarted.actual_port
+    srv_unstarted.stop()
+    srv_unstarted.stop()
+    srv_unstarted.start()  # no-op after stop()
+    _assert_port_immediately_rebindable(p3)
+
+    srv_rollback = real_health_cls("127.0.0.1", 0, lambda: {"status": "ok"})
+    p4 = srv_rollback.actual_port
+    real_close = srv_rollback._srv.server_close
+
+    def close_and_raise():
+        real_close()
+        raise OSError("server_close rollback boom")
+
+    monkeypatch.setattr(srv_rollback._srv, "server_close", close_and_raise)
+    with pytest.raises(RuntimeError) as exc_info2:
+        srv_rollback.start()
+    assert exc_info2.value is sentinel
+    srv_rollback.stop()  # idempotent after rollback
+    _assert_port_immediately_rebindable(p4)

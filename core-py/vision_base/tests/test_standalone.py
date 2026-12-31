@@ -155,12 +155,20 @@ def test_standalone_records_never_interleave():
 
 
 @pytest.mark.parametrize("section,key,value,expected", [
-    ("backend", "align", "top_left",
-     "backend.align: 'top_left' is not supported by backend 'synthetic'"),
+    ("backend", "align", "bottom",
+     "backend.align: must be 'center' or 'top_left'"),
+    ("backend", "align", None,
+     "backend.align: must be 'center' or 'top_left'"),
     ("backend", "nms_threshold", 0.5,
      "backend.nms_threshold: 0.5 is not supported by this vb-runtime (only 0.45)"),
+    ("backend", "nms_threshold", None,
+     "backend.nms_threshold: must be a number"),
     ("native", "jpeg_quality", 90,
      "native.jpeg_quality: 90 is not supported by this vb-runtime (only 85)"),
+    ("native", "jpeg_quality", None,
+     "native.jpeg_quality: must be an integer"),
+    ("native", "jpeg_quality", 85.0,
+     "native.jpeg_quality: must be an integer"),
 ])
 def test_standalone_rejects_unsupported_value_at_startup(tmp_path, section, key,
                                                          value, expected):
@@ -187,3 +195,190 @@ def test_standalone_accepts_supported_defaults(tmp_path):
     rc, out, err = run_standalone(tmp_path, seconds=2.0, config=p)
     assert rc == 0, err
     assert parse_all(out)
+
+
+def test_synthetic_align_top_left_vs_center_geometry(tmp_path):
+    """Non-square 640x360 -> 640x640 must propagate align through
+    SyntheticContext, emitting pad_y=0 (top_left) vs pad_y=140 (center) on
+    VBR1 frames and exact inverse-mapped boxes on standalone vb.frame/1."""
+    import threading
+    from vision_base.runtime_client import RuntimeClient
+
+    for align, want_pad_y, want_y0, want_y1 in (
+        ("center", 140.0, 0.322222, 0.677778),
+        ("top_left", 0.0, 0.711111, 1.0),
+    ):
+        rt_cfg = {
+            "backend": {"name": "synthetic", "boxes": 1, "model_w": 640, "model_h": 640,
+                        "align": align, "infer_ms": 0},
+        }
+        p_rt = tmp_path / f"ipc-{align}.json"
+        p_rt.write_text(json.dumps(rt_cfg))
+        got_frames = []
+        ev = threading.Event()
+
+        def on_frame(idx, res):
+            got_frames.append(res)
+            ev.set()
+
+        client = RuntimeClient(
+            [BIN, "--ipc-fd", "{fd}"], str(p_rt),
+            on_frame=on_frame, on_event=lambda *a: None,
+            on_stats=lambda *a: None, on_state=lambda *a: None, on_exit=lambda *a: None,
+        )
+        try:
+            client.start()
+            client.request(
+                "add", 5.0,
+                stream={"index": 0, "id": "cam-0", "url": "synthetic://?w=640&h=360&fps=30&boxes=1",
+                        "transport": "tcp", "options": {}},
+                analyzers=[],
+            )
+            assert ev.wait(timeout=5.0), f"no frame for align={align}"
+            geom = got_frames[0].geom
+            assert geom.align == align
+            assert geom.pad_y == pytest.approx(want_pad_y, abs=1e-5)
+            assert geom.src_w == 640 and geom.src_h == 360
+        finally:
+            client.stop()
+
+        cfg = json.loads(FIXTURE.read_text())
+        cfg["backend"].update({"align": align, "boxes": 1, "model_w": 640, "model_h": 640})
+        cfg["streams"] = [{
+            "stream_id": "cam-a",
+            "url": "synthetic://?w=640&h=360&fps=30&boxes=1",
+            "transport": "tcp",
+            "options": {},
+        }]
+        p_st = tmp_path / f"st-{align}.json"
+        p_st.write_text(json.dumps(cfg))
+        rc, out, err = run_standalone(tmp_path, "--frame-every", "1", seconds=1.2, config=p_st)
+        assert rc == 0, err
+        frames = [o for o in parse_all(out) if o["schema"] == "vb.frame/1" and o["seq"] == 0]
+        assert frames, f"missing seq=0 frame for align={align}"
+        box = frames[0]["detections"][0]["box"]
+        assert box[1] == pytest.approx(want_y0, abs=1e-5), (align, box)
+        assert box[3] == pytest.approx(want_y1, abs=1e-5), (align, box)
+
+
+_ALL_ZONE_ANALYZER = [{
+    "name": "zone",
+    "config": {
+        "zones": [{"id": "all", "polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}],
+        "classes": [0],
+    },
+}]
+
+
+def test_standalone_delayed_open_and_roi_handshake_succeeds(tmp_path):
+    """Two-phase slow add (open_delay=5.6s + read_delay=5.6s = 11.2s with
+    open_timeout_s=6.0s) must succeed and emit frames, events, and status."""
+    cfg = json.loads(FIXTURE.read_text())
+    cfg["runtime"] = {"open_timeout_s": 6.0}
+    cfg["streams"] = [{
+        "stream_id": "slow-cam",
+        "url": "synthetic://?w=640&h=640&fps=20&boxes=1&open_delay_ms=5600&read_delay_ms=5600",
+        "transport": "tcp",
+        "options": {"roi_crop": [0.1, 0.1, 0.9, 0.9], "analyzers": _ALL_ZONE_ANALYZER},
+    }]
+    p = tmp_path / "slow-ok.json"
+    p.write_text(json.dumps(cfg))
+    rc, out, err = run_standalone(tmp_path, "--frame-every", "1", "--status-every", "1",
+                                  seconds=13.0, config=p)
+    assert rc == 0, err
+    objs = parse_all(out)
+    frames = [o for o in objs if o["schema"] == "vb.frame/1"]
+    events = [o for o in objs if o["schema"] == "vb.event/1"]
+    statuses = [o for o in objs if o["schema"] == "vb.status/1"]
+    assert frames and {f["stream_id"] for f in frames} == {"slow-cam"}
+    assert events and {e["stream_id"] for e in events} == {"slow-cam"}
+    assert any(e["type"] == "zone_enter" for e in events)
+    assert statuses and {s["stream_id"] for s in statuses[-1]["streams"]} == {"slow-cam"}
+
+
+def test_standalone_first_stream_open_timeout_second_succeeds_with_events(tmp_path):
+    """open() returning true after open_timeout_s (700ms > 400ms) must be closed
+    and rejected with 'open timeout'; stream 2 must emit frames, events, status."""
+    cfg = json.loads(FIXTURE.read_text())
+    cfg["runtime"] = {"open_timeout_s": 0.4}
+    cfg["streams"] = [
+        {"stream_id": "slow-open-cam",
+         "url": "synthetic://?w=640&h=640&fps=20&boxes=1&open_delay_ms=700",
+         "transport": "tcp",
+         "options": {"analyzers": _ALL_ZONE_ANALYZER}},
+        {"stream_id": "good-cam",
+         "url": "synthetic://?w=640&h=640&fps=20&boxes=1",
+         "transport": "tcp",
+         "options": {"analyzers": _ALL_ZONE_ANALYZER}},
+    ]
+    p = tmp_path / "open-timeout-mixed.json"
+    p.write_text(json.dumps(cfg))
+    rc, out, err = run_standalone(tmp_path, "--frame-every", "1", "--status-every", "1",
+                                  seconds=2.5, config=p)
+    assert rc == 0, err
+    assert "slow-open-cam failed: open timeout" in err, err
+    objs = parse_all(out)
+    frames = [o for o in objs if o["schema"] == "vb.frame/1"]
+    events = [o for o in objs if o["schema"] == "vb.event/1"]
+    statuses = [o for o in objs if o["schema"] == "vb.status/1"]
+    assert frames and {f["stream_id"] for f in frames} == {"good-cam"}
+    assert events and {e["stream_id"] for e in events} == {"good-cam"}
+    assert any(e["type"] == "zone_enter" for e in events)
+    assert statuses and {s["stream_id"] for s in statuses[-1]["streams"]} == {"good-cam"}
+
+
+def test_standalone_first_stream_slow_timeout_second_succeeds_no_ghost(tmp_path):
+    """ROI handshake timeout on stream 0 must fail cleanly with zero ghost stream."""
+    cfg = json.loads(FIXTURE.read_text())
+    cfg["runtime"] = {"open_timeout_s": 0.4}
+    cfg["streams"] = [
+        {"stream_id": "bad-cam",
+         "url": "synthetic://?w=640&h=640&fps=20&boxes=1&open_delay_ms=100&read_delay_ms=700",
+         "transport": "tcp",
+         "options": {"roi_crop": [0.1, 0.1, 0.9, 0.9], "analyzers": _ALL_ZONE_ANALYZER}},
+        {"stream_id": "good-cam",
+         "url": "synthetic://?w=640&h=640&fps=20&boxes=1",
+         "transport": "tcp",
+         "options": {"analyzers": _ALL_ZONE_ANALYZER}},
+    ]
+    p = tmp_path / "mixed.json"
+    p.write_text(json.dumps(cfg))
+    rc, out, err = run_standalone(tmp_path, "--frame-every", "1", "--status-every", "1",
+                                  seconds=2.5, config=p)
+    assert rc == 0, err
+    assert "bad-cam failed: roi handshake timeout" in err, err
+    objs = parse_all(out)
+    frames = [o for o in objs if o["schema"] == "vb.frame/1"]
+    events = [o for o in objs if o["schema"] == "vb.event/1"]
+    statuses = [o for o in objs if o["schema"] == "vb.status/1"]
+    assert frames and {f["stream_id"] for f in frames} == {"good-cam"}
+    assert events and {e["stream_id"] for e in events} == {"good-cam"}
+    assert any(e["type"] == "zone_enter" for e in events)
+    assert statuses and {s["stream_id"] for s in statuses[-1]["streams"]} == {"good-cam"}
+
+
+@pytest.mark.parametrize("phase,url,opts", [
+    ("open", "synthetic://?w=640&h=640&fps=10&boxes=1&open_delay_ms=3000", {}),
+    ("roi_read", "synthetic://?w=640&h=640&fps=10&boxes=1&open_delay_ms=0&read_delay_ms=3000",
+     {"roi_crop": [0.1, 0.1, 0.9, 0.9]}),
+])
+def test_standalone_sigterm_interrupts_in_flight_add_immediately(tmp_path, phase, url, opts):
+    """SIGTERM during blocking open() or ROI read() must interrupt immediately (<1.0s)."""
+    cfg = json.loads(FIXTURE.read_text())
+    cfg["runtime"] = {"open_timeout_s": 5.0}
+    cfg["streams"] = [{"stream_id": f"hung-{phase}", "url": url, "transport": "tcp", "options": opts}]
+    p = tmp_path / f"sigterm-{phase}.json"
+    p.write_text(json.dumps(cfg))
+    proc = subprocess.Popen(
+        [BIN, "--standalone", "--config", str(p), "--output", "jsonl", "--frame-every", "1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.3)
+    assert proc.poll() is None, "process exited before entering blocking phase"
+    t0 = time.monotonic()
+    proc.send_signal(signal.SIGTERM)
+    out, err = proc.communicate(timeout=5.0)
+    elapsed = time.monotonic() - t0
+    assert proc.returncode == 0, err.decode()
+    assert elapsed < 1.0, f"{phase}: SIGTERM took {elapsed:.2f}s (did not interrupt 3000ms sleep)"
+    objs = parse_all(out.decode())
+    assert [o for o in objs if o["schema"] in ("vb.frame/1", "vb.event/1")] == []

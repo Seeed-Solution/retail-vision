@@ -22,11 +22,29 @@ int main() {
                                          "nms_threshold": 0.45},
                              "native": {"jpeg_quality": 85}})"), "");
 
-    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "align": "top_left"}})"),
-                "backend.align: 'top_left' is not supported by backend 'synthetic'");
-    for (const char* name : {"cpu", "rknn", "trt"})
+    for (const char* name : {"cpu", "rknn", "trt", "synthetic"})
         CHECK_STREQ(load_err((std::string(R"({"backend": {"align": "top_left", "name": ")") +
                               name + "\"}}").c_str()), "");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "hailo", "align": "center"}})"), "");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "hailo", "align": "top_left"}})"),
+                "backend.align: 'top_left' is not supported by backend 'hailo'");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "align": "bottom"}})"),
+                "backend.align: must be 'center' or 'top_left'");
+    // Explicit null and non-integer float quality must fail closed (matching config.py).
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "align": null}})"),
+                "backend.align: must be 'center' or 'top_left'");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "nms_threshold": null}})"),
+                "backend.nms_threshold: must be a number");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic"},
+                             "native": {"jpeg_quality": null}})"),
+                "native.jpeg_quality: must be an integer");
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic"},
+                             "native": {"jpeg_quality": 85.0}})"),
+                "native.jpeg_quality: must be an integer");
+    // Unknown backend.decoder keys must fail closed.
+    CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic",
+                                         "decoder": {"type": "yolox", "unknown_knob": 1}}})"),
+                "backend.decoder.unknown_knob: unknown decoder key");
     CHECK_STREQ(load_err(R"({"backend": {"name": "synthetic", "nms_threshold": 0.5}})"),
                 "backend.nms_threshold: 0.5 is not supported by this vb-runtime "
                 "(only 0.45)");

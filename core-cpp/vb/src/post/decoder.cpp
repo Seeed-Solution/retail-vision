@@ -154,6 +154,21 @@ public:
 };
 
 bool parse_spec(const Json& j, DecodeSpec& s, std::string& err) {
+    static const char* const kKnownKeys[] = {
+        "type", "num_classes", "reg_max", "strides",
+        "keypoints", "top_k", "softmax", "grid_center_activation",
+        "class_groups",
+    };
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        bool known = false;
+        for (const char* k : kKnownKeys) {
+            if (it.key() == k) { known = true; break; }
+        }
+        if (!known) {
+            err = "backend.decoder." + it.key() + ": unknown decoder key";
+            return false;
+        }
+    }
     s.type = j.at("type").get<std::string>();
     auto get_int = [&](const char* key, int& v, int lo) -> bool {
         auto it = j.find(key);
