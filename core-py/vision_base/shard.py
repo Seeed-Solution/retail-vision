@@ -189,6 +189,9 @@ class Shard:
                 if ctx is None:
                     continue
                 ctx._runtime = client  # snapshot/configure go to the live client
+                ctx.backend_name = hello.backend
+                if not ctx.attr_names:
+                    ctx.attr_names = hello.attr_names
                 try:
                     self._send_add(client, ctx, first=False)
                 except RuntimeGone:
@@ -294,6 +297,15 @@ class Shard:
 
     def _on_stats(self, stats: dict) -> None:
         self.last_stats = stats
+        if isinstance(stats, dict):
+            for st in stats.get("streams") or []:
+                try:
+                    idx = int(st.get("stream_index", -1))
+                except (TypeError, ValueError):
+                    continue
+                ctx = self.contexts.get(idx)
+                if ctx is not None and "decode" in st:
+                    ctx.decode_path = str(st.get("decode") or "")
 
     def _on_tensors(self, idx: int, tf) -> None:
         """§6.12: fill stream_id, queue for the hook thread."""
@@ -315,6 +327,12 @@ class Shard:
             if self._stopping:
                 return
             self._client = None
+            # Assign a fresh empty dict (never None, never in-place clear())
+            # so concurrent heartbeats hold a valid dict and subsequent
+            # heartbeats omit stale native snapshot fields until fresh stats.
+            self.last_stats = {}
+            for ctx in self.contexts.values():
+                ctx.decode_path = ""
             self.runtime_restarts += 1
             had_hello = self.hello is not None
             if not had_hello:
@@ -348,6 +366,7 @@ class Shard:
             self._next_index += 1
             ctx = StreamContext(idx, spec, client,
                                 self.hello.attr_names if self.hello else ())
+            ctx.backend_name = self.hello.backend if self.hello else ""
             self.contexts[idx] = ctx
             self._by_stream_id[spec.stream_id] = idx
             self._active.add(idx)
@@ -622,7 +641,8 @@ class Shard:
             # percentile or substitute a zero when native stats are absent.
             for key in ("processed_frames", "inference_ms_p50",
                         "inference_ms_p95", "queue_delay_ms_p95",
-                        "dropped_frames", "rate_skipped"):
+                        "dropped_frames", "rate_skipped",
+                        "last_frame_wall_ms", "infer_errors"):
                 if key in st:
                     entry[key] = st[key]
             out.append(entry)

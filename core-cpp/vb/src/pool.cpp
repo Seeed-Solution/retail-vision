@@ -161,6 +161,7 @@ void ContextPool::process(const std::shared_ptr<StreamState>& s, FrameBuf& f,
     const FrameBuf* const one_frame[1] = {&f};
     int rc = ctx->infer(one_frame, 1, s->spec.score_threshold, 0.45f, &res, err);
     if (rc != 0) {
+        s->metrics.record_infer_error();
         s->metrics.record_state("error", err);
         return;  // frame dropped; the source keeps producing
     }

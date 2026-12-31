@@ -268,6 +268,10 @@ class Supervisor:
         self._startup_timeout_s = max(heartbeat_timeout_s, 15.0)
         self.state_dir = cfg.state_dir
         self.topic_root = cfg.mqtt["topic_root"].rstrip("/")
+        pub_raw = cfg.mqtt.get("publish_topic_root")
+        self.publish_topic_root = (
+            pub_raw.strip("/") if pub_raw is not None else self.topic_root
+        )
         self.client_id = cfg.mqtt.get("client_id") or cfg.device_id
         self.session_id = str(int(time.time() * 1000))
         self.runtime_argv = runtime_argv or [cfg.native["binary"],
@@ -279,6 +283,13 @@ class Supervisor:
         self._pending: dict[str, dict] = {}
         self._req_counter = 0
         self._control: MqttClient | None = None
+        self._legacy_cfg: dict | None = (
+            dict(cfg.mqtt["legacy_status"])
+            if isinstance(cfg.mqtt.get("legacy_status"), dict) else None
+        )
+        self._legacy_status: MqttClient | None = None
+        self._legacy_mu = threading.Lock()
+        self._legacy_closing = False
         self._plane = ControlPlane(cfg.device_id)
         self._plane_ops = _ControlOps(self)
         self._health: HealthServer | None = None
@@ -363,7 +374,7 @@ class Supervisor:
             "runtime_argv": list(self.runtime_argv),
             "runtime_cfg": runtime_config(self.cfg, index),
             "state_dir": os.path.join(self.state_dir, f"shard-{index}"),
-            "topic_root": self.topic_root,
+            "topic_root": self.publish_topic_root,
             "restart_backoff_s": self.backoff_s,
             "hello_timeout_s": self.cfg.native["hello_timeout_s"],
             "open_timeout_s": self.cfg.runtime["open_timeout_s"],
@@ -782,6 +793,44 @@ class Supervisor:
 
     # ------------------------------------------------------------- mqtt setup
 
+    def _on_legacy_connect(self) -> None:
+        cfg = self._legacy_cfg
+        if not cfg:
+            return
+        topic = cfg["topic"].strip("/")
+        online = str(cfg.get("online_payload", "online")).encode("utf-8")
+        retain = bool(cfg.get("retain", True))
+        with self._legacy_mu:
+            if self._legacy_closing or self._stopping() or self._legacy_status is None:
+                return
+            try:
+                ok = self._legacy_status.publish(topic, online, qos=0, retain=retain)
+            except Exception:
+                ok = False
+        if not ok:
+            log.warning("legacy_status online publish failed for topic %s", topic)
+
+    def _start_legacy_status(self, mqtt: dict) -> None:
+        cfg = self._legacy_cfg
+        if not cfg:
+            return
+        topic = cfg["topic"].strip("/")
+        offline = str(cfg.get("offline_payload", "offline")).encode("utf-8")
+        retain = bool(cfg.get("retain", True))
+        client = MqttClient(
+            mqtt["host"], mqtt["port"],
+            client_id=f"{self.client_id}-legacy-status",
+            username=mqtt.get("username", ""), password=mqtt.get("password", ""),
+            tls=bool(mqtt.get("tls", False)), ca_file=mqtt.get("ca_file", ""),
+            keepalive_s=mqtt.get("keepalive_s", 30),
+            will=Will(topic, offline, qos=0, retain=retain),
+            on_connect=self._on_legacy_connect)
+        with self._legacy_mu:
+            if self._legacy_closing or self._stopping():
+                return
+            self._legacy_status = client
+        client.connect(timeout_s=10.0)
+
     def _offline_payload(self) -> bytes:
         return _jsonb({"schema": "vb.status/1", "timestamp": int(time.time() * 1000),
                        "session_id": self.session_id,
@@ -855,6 +904,10 @@ class Supervisor:
         if self._stopping():
             self.stop()
             return
+        self._start_legacy_status(mqtt)
+        if self._stopping():
+            self.stop()
+            return
 
         n = len(self.cfg.streams)
         count = self._shard_count_for(n)
@@ -910,6 +963,10 @@ class Supervisor:
             self._stop.wait(0.05)
 
     def stop(self, timeout_s: float = 10.0) -> None:
+        # Close the legacy_status gate first, before the multi-second shard
+        # teardown window, so a reconnect callback cannot republish online.
+        with self._legacy_mu:
+            self._legacy_closing = True
         self._stop_requested = True
         self._stop.set()
         with self._cmd_cv:
@@ -939,6 +996,27 @@ class Supervisor:
                     h.conn.close()
                 except Exception:
                     pass
+            legacy_client = None
+            with self._legacy_mu:
+                legacy_client = self._legacy_status
+                self._legacy_status = None
+                if (legacy_client is not None and legacy_client.connected
+                        and self._legacy_cfg is not None):
+                    lcfg = self._legacy_cfg
+                    ltopic = lcfg["topic"].strip("/")
+                    offline = str(lcfg.get("offline_payload", "offline")).encode("utf-8")
+                    retain = bool(lcfg.get("retain", True))
+                    try:
+                        ok = legacy_client.publish(ltopic, offline, qos=0,
+                                                   retain=retain)
+                    except Exception:
+                        ok = False
+                    if not ok:
+                        log.warning(
+                            "legacy_status offline publish failed for topic %s",
+                            ltopic)
+            if legacy_client is not None:
+                legacy_client.close()
             # clean offline status (no LWT race: we still hold the session)
             if self._control is not None:
                 if self._control.connected:

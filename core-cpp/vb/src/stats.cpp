@@ -68,6 +68,11 @@ void StreamMetrics::add_text_vote_dedup(uint64_t n) {
     text_vote_dedup_ += n;
 }
 
+void StreamMetrics::record_infer_error() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++infer_errors_;
+}
+
 void StreamMetrics::set_stage2_backend(const std::string& backend, bool fallback) {
     std::lock_guard<std::mutex> lk(mu_);
     stage2_backend_ = backend;
@@ -89,6 +94,11 @@ std::string StreamMetrics::state() const {
 uint64_t StreamMetrics::processed() const {
     std::lock_guard<std::mutex> lk(mu_);
     return processed_;
+}
+
+uint64_t StreamMetrics::infer_errors() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return infer_errors_;
 }
 
 double StreamMetrics::last_frame_wall_ms() const {
@@ -120,9 +130,11 @@ Json StreamMetrics::to_json(uint32_t stream_index) const {
     j["fps"] = fps;
     j["decode"] = decode_;
     // Cumulative successful native processing count for this StreamState.
-    // Read the member while mu_ is held; calling processed() here would
-    // attempt to acquire the same non-recursive mutex a second time.
+    // Read members while mu_ is held; calling processed() or
+    // last_frame_wall_ms() here would re-enter the non-recursive mutex.
     j["processed_frames"] = processed_;
+    j["last_frame_wall_ms"] = last_wall_;
+    j["infer_errors"] = infer_errors_;
     j["inference_ms_p50"] = percentile(inf_ms_, 0.50);
     j["inference_ms_p95"] = percentile(inf_ms_, 0.95);
     j["queue_delay_ms_p95"] = percentile(qd_ms_, 0.95);

@@ -1148,6 +1148,15 @@ int main(int argc, char** argv) {
         CHECK(j2.at("fps").get<double>() < 60.0);
         CHECK(j2.at("processed_frames").get<uint64_t>() == 30);
         CHECK(j2.at("inference_ms_p50").get<double>() == 10.0);
+        CHECK_NEAR(j2.at("last_frame_wall_ms").get<double>(), now - 900.0 + 29 * 30.0, 1e-6);
+        CHECK(j2.at("infer_errors").get<uint64_t>() == 0);
+        StreamMetrics fresh;
+        Json jf = fresh.to_json(0);
+        CHECK_NEAR(jf.at("last_frame_wall_ms").get<double>(), 0.0, 1e-9);
+        CHECK(jf.at("infer_errors").get<uint64_t>() == 0);
+        fresh.record_infer_error();
+        fresh.record_infer_error();
+        CHECK(fresh.to_json(0).at("infer_errors").get<uint64_t>() == 2);
         std::printf("stats fps window: OK (%.2f)\n", j2.at("fps").get<double>());
     }
 

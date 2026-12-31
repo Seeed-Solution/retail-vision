@@ -233,7 +233,9 @@
   "hooks.StreamContext": {
    "analyzer_configs": "(self, hooks: \"'AppHooks'\") -> 'list[dict]'",
    "attr_names": "attribute",
+   "backend_name": "attribute",
    "configure_analyzer": "(self, name: 'str', config: 'dict', timeout_s: 'float' = 3.0) -> 'dict'",
+   "decode_path": "attribute",
    "index": "attribute",
    "last_state": "attribute",
    "request_snapshot": "(self, seq: 'int' = 0, track_id: 'int' = 0, crop: 'bool' = True, max_side: 'int' = 640, timeout_s: 'float' = 3.0) -> 'tuple[dict, bytes]'",
@@ -913,6 +915,39 @@
        "default": "",
        "type": "string"
       },
+      "legacy_status": {
+       "additionalProperties": false,
+       "default": null,
+       "properties": {
+        "offline_payload": {
+         "default": "offline",
+         "type": "string"
+        },
+        "online_payload": {
+         "default": "online",
+         "type": "string"
+        },
+        "qos": {
+         "const": 0,
+         "default": 0
+        },
+        "retain": {
+         "default": true,
+         "type": "boolean"
+        },
+        "topic": {
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "topic"
+       ],
+       "type": [
+        "object",
+        "null"
+       ]
+      },
       "password": {
        "default": "",
        "type": "string"
@@ -922,6 +957,10 @@
        "maximum": 65535,
        "minimum": 1,
        "type": "integer"
+      },
+      "publish_topic_root": {
+       "minLength": 1,
+       "type": "string"
       },
       "status_interval_s": {
        "default": 10,

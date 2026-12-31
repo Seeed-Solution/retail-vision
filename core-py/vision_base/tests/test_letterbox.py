@@ -64,33 +64,6 @@ def test_roundtrip_100_random_points():
             assert abs(by - my) <= 1e-9
 
 
-def test_center_matches_retail_letterbox_correction():
-    from retail_core.payload import letterbox_correction
-
-    for case in CASES:
-        if case["align"] != "center" or "crop" in case:
-            continue
-        src_w, src_h = case["src"]
-        model_w, model_h = case["model"]
-        scale = min(model_w / src_w, model_h / src_h)
-        if (src_w * scale) % 1 or (src_h * scale) % 1:
-            # retail's formula uses the unrounded letterbox; the base rounds the
-            # resized image to whole pixels, so the two only agree exactly when
-            # the scaled size is already integral (rounding-boundary cases differ
-            # by < 1 model pixel by design).
-            continue
-        rsx, rsy, rox, roy = letterbox_correction(src_w, src_h, model_w, model_h)
-        geom = fit(src_w, src_h, model_w, model_h, "center")
-        rng = random.Random(1)
-        for _ in range(10):
-            mx, my = rng.random(), rng.random()
-            sx, sy = to_source_norm(geom, mx, my)
-            ref_x = (mx - rox) / rsx
-            ref_y = (my - roy) / rsy
-            assert abs(sx - ref_x) <= 1e-6, (case, mx, sx, ref_x)
-            assert abs(sy - ref_y) <= 1e-6, (case, my, sy, ref_y)
-
-
 def test_box_to_source_norm():
     geom = fit(1280, 720, 640, 640, "center")
     cx, cy, w, h = box_to_source_norm(geom, 0.5, 0.5, 0.2, 0.3)

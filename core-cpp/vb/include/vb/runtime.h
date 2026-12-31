@@ -118,6 +118,7 @@ public:
     void add_dropped(uint64_t n);
     void add_rate_skipped(uint64_t n);
     void add_text_vote_dedup(uint64_t n);
+    void record_infer_error();
     void set_stage2_backend(const std::string& backend, bool fallback);
     void record_stage2(float ms, bool failed);
 
@@ -126,12 +127,14 @@ public:
     Json to_json(uint32_t stream_index) const;
     // Convenience counters for tests.
     uint64_t processed() const;
+    uint64_t infer_errors() const;
     double last_frame_wall_ms() const;
 
 private:
     mutable std::mutex mu_;
     std::string state_ = "starting", error_, decode_;
     uint64_t processed_ = 0, dropped_ = 0, rate_skipped_ = 0, text_vote_dedup_ = 0;
+    uint64_t infer_errors_ = 0;
     std::deque<float> inf_ms_, qd_ms_;
     std::string stage2_backend_;
     bool fallback_active_ = false;
