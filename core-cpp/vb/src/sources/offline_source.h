@@ -33,7 +33,7 @@ bool register_effective_preprocess(const char* name, EffectivePreprocessFn fn);
 bool inspect_effective_preprocess(const std::string& name, const std::string& json, EffectivePreprocess& out, std::string& err);
 std::unique_ptr<OfflineSource> make_synthetic_offline_source(const OfflineSourceSpec&, std::string&);
 bool synthetic_offline_url_ok(const std::string& url, std::string& err);
-bool validate_synthetic_backend_json(const std::string& json, std::string& dec_out, std::string& err);
+bool validate_synthetic_backend_json(const std::string& json, std::string& dec_out, std::string& err, bool offline_strict = false);
 #if defined(VB_WITH_GST)
 std::unique_ptr<OfflineSource> make_cpu_gst_offline_source(const OfflineSourceSpec&, std::string&);
 #endif

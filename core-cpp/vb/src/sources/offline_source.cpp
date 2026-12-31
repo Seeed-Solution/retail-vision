@@ -18,7 +18,7 @@ std::unique_ptr<OfflineSource> make_cpu_offline(const OfflineSourceSpec& s, std:
 }
 bool syn_prep(const std::string& json, EffectivePreprocess& out, std::string& err) {
     out = EffectivePreprocess{}; out.decoder_type = "synthetic"; out.model_id = "synthetic"; out.model_sha256_null = true;
-    return validate_synthetic_backend_json(json, out.decoder_type, err);
+    return validate_synthetic_backend_json(json, out.decoder_type, err, true);
 }
 const bool kReg = [] {
     register_offline_source("synthetic", &make_synthetic_offline_source);
