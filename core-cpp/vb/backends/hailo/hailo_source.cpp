@@ -372,6 +372,9 @@ protected:
         OfflineFrame raw;
         if (!gst_offline_extract_rgb(s, pidx, prev_pts, raw, err)) return false;
         const LetterboxGeom g = LetterboxGeom::fit(raw.orig_w, raw.orig_h, model_w_, model_h_, Align::Center);
+        if (py_round_int(static_cast<float>(raw.orig_w) * g.scale) < 1 || py_round_int(static_cast<float>(raw.orig_h) * g.scale) < 1) {
+            err = "hailo offline: scaled letterbox dimension collapsed to 0"; return false;
+        }
         auto lb = letterbox_rgb_u8(raw.buf.host, raw.orig_w, raw.orig_h, raw.buf.stride, g);
         out = OfflineFrame{}; out.orig_w = raw.orig_w; out.orig_h = raw.orig_h;
         out.media_pts_ns = raw.media_pts_ns; out.presentation_index = pidx;

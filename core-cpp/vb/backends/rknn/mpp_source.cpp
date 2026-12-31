@@ -23,7 +23,6 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
-#include <optional>
 #include "mpp_source.h"
 #include "sources/gst_offline_util.h"
 #include "vb/json.h"
