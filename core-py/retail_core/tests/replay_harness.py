@@ -120,7 +120,7 @@ def _run_scripted_runtime(fd: int) -> None:
                     pass
             time.sleep(0.001)
 
-    send_ctl({"op": "hello", "runtime_version": "0.1.0-replay", "abi": 1,
+    send_ctl({"op": "hello", "runtime_version": "0.2.0-replay", "abi": 1,
               "backend": backend if not crash_marker or first_run else f"{backend}-v2",
               "caps": {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False},
               "model_hw": [640, 640], "model_sha256": "0" * 64, "attr_names": [],

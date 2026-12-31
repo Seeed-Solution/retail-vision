@@ -34,6 +34,21 @@
 - Signal shutdown (`main.py` / `supervisor.py`) uses lock-free
   `Supervisor.request_stop()` with idempotent `finally: sup.stop()` cleanup
   and non-overlapping watchdog shard reclamation (`_reclaim_until_exited`).
+- **Controlled native `file://` MP4 looping (`W1-1c`, `vision-base 0.2.0`)**:
+  - `AllowDirAnchor` + Linux `O_PATH`/`O_NOFOLLOW` + `/proc/self/fd` validation
+    in `file_url.{h,cpp}` gated on `VB_ALLOW_FILE_DIR`, consumed uniformly by
+    CPU (`GstSource`), Hailo (`HailoSource`), RKNN (`MppSource`), and Jetson
+    TRT (`NvSource`) with `appsink sync=TRUE, max-lateness=-1` and cross-loop
+    monotonic `seq`.
+  - Shared `DemuxBridgeCore` / `DemuxBridgeGst` 3-level-lock session controller
+    with `GClosureNotify`, single-track `Idle->Linking->Linked/Failed` claim,
+    null-safe close, final deadline check, and `QuarantineRegistry`.
+  - `Runtime` unified `StreamRunState` single-enum state machine, full-lifecycle
+    `op_remove` (`removing_indices_` + `active_removes_`), `FrameSource`
+    irreversible `shutdown_requested_` latch, and `hello.caps.file_source`.
+  - Python `control.py` strict remote URL authority validation (rejecting
+    `file://` and raw pipelines over MQTT `cmd/control`) and `Shard._send_add`
+    strict boolean `caps.file_source` gate for local `file:` URLs.
 
 ### retail_core 0.2.1
 

@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from vision_base import __version__
 from vision_base.runtime_client import RuntimeGone, RuntimeError_, RuntimeClient
 from vision_base.types import StreamSpec
 
@@ -41,7 +42,7 @@ def add_stream(client: RuntimeClient, index: int = 0) -> dict:
 def test_hello_and_pid(tmp_path, monkeypatch):
     client = make_client()
     hello = client.start(5.0)
-    assert hello.runtime_version == "0.1.0-fake"
+    assert hello.runtime_version == f"{__version__}-fake"
     assert hello.abi == 1
     assert hello.backend == "fake"
     assert hello.model_hw == (320, 320)

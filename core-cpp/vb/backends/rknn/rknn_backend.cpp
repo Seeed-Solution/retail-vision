@@ -335,6 +335,7 @@ public:
         c.max_batch = 1;
         c.keypoints = decoder_ ? decoder_->keypoints() : 0;
         c.exclusive_device = false;
+        c.file_source = true;
         return c;
     }
 

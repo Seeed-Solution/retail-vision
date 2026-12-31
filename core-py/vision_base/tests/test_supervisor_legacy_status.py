@@ -261,7 +261,7 @@ wlock, stop, first_run = threading.Lock(), threading.Event(), not os.path.exists
 def send(m, b):
     with wlock: os.write(FD, HDR.pack(m, len(b)) + b)
 def ctl(o): send(b"VBC1", json.dumps(o, separators=(",", ":")).encode())
-ctl({"op": "hello", "runtime_version": "0.1.0-script", "abi": 1,
+ctl({"op": "hello", "runtime_version": "0.2.0-script", "abi": 1,
      "backend": "rknn-v1" if first_run else "rknn-v2",
      "caps": {"max_contexts": 2, "max_batch": 1, "keypoints": 0, "exclusive_device": False},
      "model_hw": [640, 640], "model_sha256": "0" * 64, "attr_names": [],

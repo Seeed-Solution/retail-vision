@@ -29,6 +29,7 @@
 #include "vb/backend.h"
 #include "vb/json.h"
 #include "vb/post.h"
+#include "vb/runtime.h"
 
 #if defined(VB_WITH_GST)
 #include "sources/gst_source.h"
@@ -178,7 +179,6 @@ int main(int argc, char** argv) {
         CHECK(hw.second == fx.at("model_h").get<int>());
         CHECK(backend->model_sha256().size() == 64);
         CHECK(backend->caps().max_batch == 1);
-        CHECK(!backend->caps().file_source);
 
         auto ctx = backend->create_context(0, err);
         CHECK(ctx != nullptr);
@@ -435,6 +435,35 @@ int main(int argc, char** argv) {
         std::printf("C3: controlled file source delivered %d frames + kReadEof(-2)\n", frames);
     }
 #endif
+
+    // Verify CPU backend caps.file_source & Runtime::emit_hello() parity.
+    {
+        std::string err;
+        vb::Json cj;
+        cj["model_path"] = const_onnx;
+        auto b = vb::make_cpu_backend(vb::json_dump(cj), err);
+        CHECK(b != nullptr);
+#if defined(VB_WITH_GST)
+        const bool expect_fs = true;
+#else
+        const bool expect_fs = false;
+#endif
+        CHECK(b->caps().file_source == expect_fs);
+        vb::Writer w;
+        vb::Json hello_rec;
+        w.start([](const uint8_t*, size_t) {});
+        vb::RuntimeConfig rcfg;
+        rcfg.backend_name = "cpu";
+        vb::Runtime rt(std::move(b), rcfg, w);
+        rt.on_reply_record = [&](const vb::Json& j) {
+            if (j.value("op", std::string()) == "hello") hello_rec = j;
+        };
+        rt.emit_hello();
+        CHECK(!hello_rec.is_null());
+        CHECK(hello_rec.at("caps").at("file_source").get<bool>() == expect_fs);
+        w.stop();
+        std::printf("cpu_backend: caps.file_source & hello parity (%d) OK\n", expect_fs ? 1 : 0);
+    }
 
     std::printf("cpu_backend: all OK\n");
     // ---- Part D: backend.input (§6.11) -------------------------------

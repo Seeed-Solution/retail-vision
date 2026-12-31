@@ -3,7 +3,7 @@
 Standard library only (spec BASE-1 §5.2.1); no per-frame pixel or tensor
 computation lives here.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .types import (Detection, Event, FrameResult, Hello, LetterboxGeom,
                     RawTensor, StreamSpec, TensorFrame)

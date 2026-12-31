@@ -22,6 +22,7 @@
 #include "runtime_config.h"
 
 #include "vb/backend.h"
+#include "vb/runtime.h"
 #include "vb/post.h"
 
 using namespace vb;
@@ -315,6 +316,28 @@ static void test_stub_backend_end_to_end() {
     CHECK(caps.max_batch == 8);
     CHECK(caps.keypoints == 17);
     CHECK(caps.exclusive_device);
+#ifdef VB_EXPECT_FILE_SOURCE
+    const bool expect_fs = (VB_EXPECT_FILE_SOURCE != 0);
+    CHECK(caps.file_source == expect_fs);
+    {
+        std::string herr;
+        auto hb = create_backend("hailo", R"({"model_path":"stub.hef"})", herr);
+        CHECK(hb != nullptr);
+        Writer w;
+        Json hello_rec;
+        w.start([](const uint8_t*, size_t) {});
+        RuntimeConfig rcfg;
+        rcfg.backend_name = "hailo";
+        Runtime rt(std::move(hb), rcfg, w);
+        rt.on_reply_record = [&](const Json& j) {
+            if (j.value("op", std::string()) == "hello") hello_rec = j;
+        };
+        rt.emit_hello();
+        CHECK(!hello_rec.is_null());
+        CHECK(hello_rec.at("caps").at("file_source").get<bool>() == expect_fs);
+        w.stop();
+    }
+#endif
 
     auto ctx = backend->create_context(0, err);
     CHECK(ctx != nullptr);

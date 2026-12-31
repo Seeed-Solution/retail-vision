@@ -31,7 +31,7 @@
 
 namespace vb {
 
-constexpr const char* runtime_version() { return "0.1.0"; }
+constexpr const char* runtime_version() { return "0.2.0"; }
 
 // ---- LatestFrame (§5.4: keep only the newest frame; drop-old counts) ----
 class LatestFrame {

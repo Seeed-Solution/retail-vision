@@ -334,6 +334,11 @@ public:
         c.max_batch = batch_size_;
         c.keypoints = decoder_ ? decoder_->keypoints() : 0;
         c.exclusive_device = true;
+#ifdef VB_WITH_GST
+        c.file_source = true;
+#else
+        c.file_source = false;
+#endif
         return c;
     }
 
