@@ -602,7 +602,12 @@ void Runtime::stop() {
         for (auto& kv : streams_) {
             // atomic: no frame lock, so a long frame cannot delay shutdown
             kv.second->removing = true;
+            kv.second->stop_source = true;
             kv.second->holder_cv.notify_all();
+            {
+                std::lock_guard<std::mutex> rlk(kv.second->remove_mu);
+            }
+            kv.second->remove_cv.notify_all();
             if (kv.second->source) active_stream_sources.push_back(kv.second->source);
         }
     }
@@ -1328,9 +1333,9 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
                             std::optional<FrameBuf> first) {
     FrameBuf f;
     for (;;) {
-        if (stopping_) break;
-        if (s->removing) break;
+        if (stopping_ || s->stop_source) break;
         int r = first.has_value() ? 1 : src->read(f, 100);
+        if (stopping_ || s->stop_source) break;
         if (first.has_value()) { f = std::move(*first); first.reset(); }
         if (r == 1) {
             f.stream_index = s->index;
@@ -1365,6 +1370,7 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
             continue;
         } else {
             // Lost stream: reconnecting, retry after reconnect_delay_s.
+            if (stopping_ || s->stop_source) break;
             s->got_first_frame = false;
             s->metrics.record_state("reconnecting", "read failed");
             Json j;
@@ -1374,14 +1380,25 @@ void Runtime::source_thread(std::shared_ptr<StreamState> s,
             j["error"] = "read failed";
             push_reply_record(j);
             src->close();
-            double until = now_s() + cfg_.reconnect_delay_s;
-            while (!stopping_ && now_s() < until)
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (cfg_.reconnect_delay_s > 0.0) {
+                std::unique_lock<std::mutex> rlk(s->remove_mu);
+                s->remove_cv.wait_for(
+                    rlk, std::chrono::duration<double>(cfg_.reconnect_delay_s),
+                    [&] { return stopping_.load() || s->stop_source.load(); });
+            }
             std::string err;
-            while (!stopping_) {
-                if (s->removing) return;
-                if (src->open(err)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            while (!stopping_ && !s->stop_source) {
+                if (src->open(err)) {
+                    if (stopping_ || s->stop_source) {
+                        src->close();
+                        return;
+                    }
+                    break;
+                }
+                std::unique_lock<std::mutex> rlk(s->remove_mu);
+                s->remove_cv.wait_for(
+                    rlk, std::chrono::milliseconds(200),
+                    [&] { return stopping_.load() || s->stop_source.load(); });
             }
         }
     }
@@ -1461,7 +1478,11 @@ void Runtime::op_remove(const Json& line) {
               "remove timeout: stream " + std::to_string(idx) + " still busy");
         return;
     }
-    // 3) Detach the stream and join its source thread.
+    // 3) Commit removal: mark stop_source irreversibly only now that !busy is
+    //    confirmed, keep streams_[idx] occupied while closing the source and
+    //    joining its thread outside streams_mu_, then erase by identity.
+    std::shared_ptr<FrameSource> active_src;
+    std::thread src_thread;
     {
         std::lock_guard<std::mutex> lk(streams_mu_);
         auto it = streams_.find(idx);
@@ -1469,13 +1490,27 @@ void Runtime::op_remove(const Json& line) {
             reply(req, false, Json(), "no stream " + std::to_string(idx));
             return;
         }
-        streams_.erase(it);
+        s->stop_source = true;
+        active_src = s->source;
         for (auto tt = source_threads_.begin(); tt != source_threads_.end(); ++tt) {
             if (tt->first == idx) {
-                if (tt->second.joinable()) tt->second.join();
+                src_thread = std::move(tt->second);
                 source_threads_.erase(tt);
                 break;
             }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(s->remove_mu);
+    }
+    s->remove_cv.notify_all();
+    if (active_src) active_src->close();
+    if (src_thread.joinable()) src_thread.join();
+    {
+        std::lock_guard<std::mutex> lk(streams_mu_);
+        auto it = streams_.find(idx);
+        if (it != streams_.end() && it->second == s) {
+            streams_.erase(it);
         }
     }
     emit_stream_state(s, "stopped", "");

@@ -253,11 +253,14 @@ struct StreamState {
     std::mutex holder_mu;
     std::condition_variable holder_cv;
     bool busy = false;  // guarded by holder_mu
-    // Removal handshake: atomic so remove() can stop new claims without
-    // waiting for the frame lock, which a context thread holds for a whole
-    // frame (a 6 s inference would otherwise make the removal wait for it and
-    // report success for a stream it never stopped).
+    // Two-phase removal handshake (R2 M1):
+    // - `removing` pauses new inference claims in ContextPool while op_remove
+    //   waits up to kRemoveBusyTimeoutMs for any in-flight frame to finish; it
+    //   is reversible on timeout without stopping source_thread.
+    // - `stop_source` is irreversible and only set after op_remove confirms
+    //   !busy (or inside Runtime::stop()) so source_thread never exits early.
     std::atomic<bool> removing{false};
+    std::atomic<bool> stop_source{false};
 
     // Pending control items applied by the holder thread before the next
     // frame (configure_analyzer semantics, §6.3).
@@ -277,8 +280,11 @@ struct StreamState {
     // Dev-mode VBT1 rate limiter (§6.12 dev.max_fps).
     DevRateLimiter dev_limiter;
 
-    // Active frame source reference so Runtime::stop() can wake blocking read().
+    // Active frame source reference so Runtime::stop() / op_remove() can wake
+    // blocking read() and interrupt reconnect backoff without holding streams_mu_.
     std::shared_ptr<FrameSource> source;
+    std::mutex remove_mu;
+    std::condition_variable remove_cv;
 };
 
 struct AddRequest {

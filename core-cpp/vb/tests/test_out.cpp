@@ -510,7 +510,8 @@ struct Loopback {
         return false;
     }
 
-    bool read_packet(double deadline, uint8_t& type, std::string& body) {
+    bool read_packet(double deadline, uint8_t& type, std::string& body,
+                     uint8_t* flags_out = nullptr) {
         for (;;) {
             const size_t avail = rx.size();
             if (avail >= 2) {
@@ -529,6 +530,7 @@ struct Loopback {
                 }
                 if (header_done && avail >= i + len) {
                     type = uint8_t(uint8_t(rx[0]) >> 4);
+                    if (flags_out) *flags_out = uint8_t(uint8_t(rx[0]) & 0x0f);
                     body = rx.substr(i, len);
                     rx.erase(0, i + len);
                     return true;
@@ -649,12 +651,15 @@ std::string publish_payload(const std::string& body) {
 }
 
 // Reads the first QoS1 PUBLISH after CONNACK and strictly asserts it is
-// the retained online status (`R/status` with `"online":true`), then ACKs it.
+// the retained online status (`R/status` with `"online":true`), with wire
+// header flags RETAIN=1 and QoS=1, then ACKs it.
 void ack_online_checked(Loopback& lb, double deadline) {
-    uint8_t type = 0;
+    uint8_t type = 0, flags = 0;
     std::string body;
-    CHECK(lb.read_packet(deadline, type, body));
+    CHECK(lb.read_packet(deadline, type, body, &flags));
     CHECK(type == 3);
+    CHECK(((flags >> 1) & 0x03) == 1);  // QoS 1
+    CHECK((flags & 0x01) == 1);         // RETAIN 1
     CHECK_STREQ(publish_topic(body), "R/status");
     CHECK(publish_payload(body).find("\"online\":true") != std::string::npos);
     ack_pid(lb, publish_pid(body));

@@ -24,6 +24,13 @@
   little-endian JSON metadata headers via `trt_plan_header.h` (rejecting raw
   NUL bytes inside the declared span, with raw plan fallback and preserved
   whole-file `model_sha256`).
+- `Runtime::op_remove` splits two-phase removal (`removing` pauses new pool
+  claims while keeping `source_thread` alive so a 2 s busy timeout resumes
+  streaming cleanly; irreversible `stop_source` is set only after `!busy` is
+  confirmed), detaches/closes/joins outside `streams_mu_` while keeping the
+  index occupied until teardown completes; `HailoSource` factory preflights
+  without entering `PLAYING`; `test_out` verifies `RETAIN=1` and `QoS=1` on
+  initial and reconnect `R/status` publishes.
 
 ### retail_core 0.2.1
 

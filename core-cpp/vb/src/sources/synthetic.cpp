@@ -118,31 +118,51 @@ public:
         }
         ever_opened_ = true;
         next_tick_s_ = now_s();
+        delay_target_s_ = 0.0;
         return true;
     }
 
     int read(FrameBuf& out, int timeout_ms) override {
-        (void)timeout_ms;  // pacing below already bounds the wait
         uint64_t seq = 0;
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (closed_) return -1;
+            const double slice_limit_s =
+                timeout_ms > 0 ? now_s() + static_cast<double>(timeout_ms) / 1000.0 : 0.0;
+
             if (p_.read_delay_ms > 0) {
-                if (cv_.wait_for(lk, std::chrono::milliseconds(p_.read_delay_ms),
+                if (delay_target_s_ <= 0.0) {
+                    delay_target_s_ = now_s() + static_cast<double>(p_.read_delay_ms) / 1000.0;
+                }
+                const double now = now_s();
+                if (delay_target_s_ > now) {
+                    const bool sliced = timeout_ms > 0 && slice_limit_s < delay_target_s_;
+                    const double wait_until = sliced ? slice_limit_s : delay_target_s_;
+                    if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
+                                     [this] { return closed_; })) {
+                        return -1;
+                    }
+                    if (sliced) {
+                        return 0;  // timeout_ms elapsed before read_delay_ms completed
+                    }
+                }
+                delay_target_s_ = 0.0;
+            }
+
+            const double now = now_s();
+            if (next_tick_s_ > now) {
+                const bool sliced = timeout_ms > 0 && slice_limit_s < next_tick_s_;
+                const double wait_until = sliced ? slice_limit_s : next_tick_s_;
+                if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
                                  [this] { return closed_; })) {
                     return -1;
                 }
-            }
-            double target = next_tick_s_;
-            next_tick_s_ += 1.0 / static_cast<double>(p_.fps);
-            double now = now_s();
-            if (target > now) {
-                if (cv_.wait_for(lk, std::chrono::duration<double>(target - now),
-                                 [this] { return closed_; })) {
-                    return -1;
+                if (sliced) {
+                    return 0;  // timeout_ms elapsed before next frame tick
                 }
             }
             if (closed_) return -1;
+            next_tick_s_ += 1.0 / static_cast<double>(p_.fps);
             seq = seq_++;
             if (p_.fail_at_seq != 0 && seq == p_.fail_at_seq) return -1;
         }
@@ -179,6 +199,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             closed_ = true;
+            delay_target_s_ = 0.0;
         }
         cv_.notify_all();
     }
@@ -192,6 +213,7 @@ private:
     bool ever_opened_ = false;
     uint64_t seq_ = 0;
     double next_tick_s_ = 0;
+    double delay_target_s_ = 0;
 };
 
 class SyntheticContext : public InferenceContext, public RawTensorSource {
