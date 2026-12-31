@@ -86,7 +86,7 @@ void ContextPool::worker(InferenceContext* ctx) {
                 // hold up the streams after it in the cursor order. A busy
                 // (or being-removed) stream is simply skipped this round.
                 std::unique_lock<std::mutex> hlk(s->holder_mu, std::try_to_lock);
-                if (!hlk.owns_lock() || s->busy || s->removing) continue;
+                if (!hlk.owns_lock() || s->busy || s->quiescing) continue;
                 FrameBuf f;
                 if (!s->latest.take(f)) continue;
                 s->busy = true;
@@ -107,7 +107,7 @@ void ContextPool::worker(InferenceContext* ctx) {
             // stream's busy flag, so skipping keeps frames and events of a
             // stopped stream from appearing after the remove reply (and from
             // being attributed to a later stream that reuses the index).
-            if (batch[i]->removing) continue;
+            if (batch[i]->quiescing) continue;
             process(batch[i], frames[i], ctx);
         }
         // Release the busy set.

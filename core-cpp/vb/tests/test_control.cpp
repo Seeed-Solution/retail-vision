@@ -140,11 +140,13 @@ int main() {
     });
 
     // hello
-    Json hello = peer.wait_control("hello", "runtime_version", "0.1.0", 2000);
+    Json hello = peer.wait_control("hello", nullptr, nullptr, 2000);
     CHECK(!hello.is_null());
+    CHECK(hello.at("runtime_version").get<std::string>() == vb::runtime_version());
     CHECK(hello.at("abi").get<int>() == 1);
     CHECK(hello.at("backend").get<std::string>() == "synthetic");
     CHECK(hello.at("caps").at("max_batch").get<int>() == 2);
+    CHECK(hello.at("caps").at("file_source").get<bool>() == false);
     CHECK(hello.contains("pid"));
     CHECK(hello.contains("model_sha256"));
     CHECK(hello.at("stage2_ready").get<bool>() == false);
