@@ -147,6 +147,7 @@ void test_oexcl_and_cli_safety() {
         sy + R"("model_w":0},)" + s1, sy + R"("model_h":-1},)" + s1, sy + R"("infer_ms":-1},)" + s1,
         cp + R"("intra_threads":18446744073709551615},)" + s1, sy + R"("boxes":18446744073709551615},)" + s1,
         sy + R"("model_w":18446744073709551615},)" + s1, sy + R"("max_batch":18446744073709551615},)" + s1,
+        sy + R"("infer_ms":1e80},)" + s1, sy + R"("infer_ms":1e25},)" + s1, cp + R"("input":{"divide":1e-40}},)" + s1,
     };
     for (size_t i = 0; i < sizeof(m2_cfgs) / sizeof(m2_cfgs[0]); ++i) {
         const std::string mc = g_tmp + "/m2_" + std::to_string(i) + ".json", mo = g_tmp + "/m2o_" + std::to_string(i) + ".jsonl"; write_text(mc, m2_cfgs[i]);

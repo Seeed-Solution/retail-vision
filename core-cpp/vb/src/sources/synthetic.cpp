@@ -396,7 +396,7 @@ bool validate_synthetic_backend_json(const std::string& json, std::string& dec_o
             return true;
         };
         if (!chk_int("max_batch", false) || !chk_int("model_w", true) || !chk_int("model_h", true) || !chk_int("boxes", false)) return false;
-        if (auto it = j.find("infer_ms"); it != j.end() && (!it->is_number() || !std::isfinite(it->get<double>()) || (offline_strict && it->get<double>() < 0.0))) { err = "backend.infer_ms invalid"; return false; }
+        if (auto it = j.find("infer_ms"); it != j.end() && (!it->is_number() || !std::isfinite(it->get<double>()) || (offline_strict && (it->get<double>() < 0.0 || it->get<double>() > 60000.0)))) { err = "backend.infer_ms invalid"; return false; }
         if (auto dj = j.find("decoder"); dj != j.end() && !dj->is_null()) {
             if (!dj->is_object()) { err = "backend.decoder must be object"; return false; }
             if (auto t = dj->find("type"); t != dj->end()) { if (!t->is_string()) { err = "backend.decoder.type must be string"; return false; } dec_out = t->get<std::string>(); }

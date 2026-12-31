@@ -8,6 +8,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -222,7 +223,8 @@ bool parse_cpu_config(const Json& j, CpuParsedCfg& out, std::string& err, bool c
             if (auto dvj = ij->find("divide"); dvj != ij->end() && !dvj->is_null()) {
                 if (!dvj->is_number()) { err = "backend.input.divide must be number"; return false; }
                 const double dv = dvj->get<double>(); const float fv = static_cast<float>(dv);
-                if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f)) { err = "backend.input.divide must be finite positive float32"; return false; }
+                const double max_px = (fv > 0.0f) ? (255.0 / static_cast<double>(fv)) : -1.0;
+                if (!std::isfinite(dv) || !std::isfinite(fv) || !(fv > 0.0f) || !std::isfinite(max_px) || max_px > static_cast<double>(std::numeric_limits<float>::max())) { err = "backend.input.divide must be finite positive float32"; return false; }
                 out.in.divide = fv;
             }
         }
