@@ -702,36 +702,54 @@ def evaluate_coco_map(stream: OfflineStream, gt_data: GtDataset) -> dict[str, An
 
 def _safe_resolve(p: pathlib.Path, label: str) -> pathlib.Path:
     try:
-        if p.is_symlink():
-            try:
-                p.stat()
-            except FileNotFoundError:
-                pass
+        try:
+            p.stat()
+        except FileNotFoundError:
+            pass
         return p.resolve()
     except (OSError, RuntimeError) as exc:
         raise ParityValidationError(f"{label} invalid path {p}: {exc}") from exc
 
 
-def _collect_file_ids(paths: list[pathlib.Path]) -> tuple[set[pathlib.Path], set[tuple[int, int]]]:
-    resolved: set[pathlib.Path] = set(); inodes: set[tuple[int, int]] = set()
-    for p in paths:
-        resolved.add(_safe_resolve(p, "path"))
+def _validate_output_plan(
+    input_paths: list[pathlib.Path],
+    file_outputs: list[tuple[str, pathlib.Path]],
+    dir_outputs: list[tuple[str, pathlib.Path]],
+) -> None:
+    file_res: set[pathlib.Path] = set(); file_ino: set[tuple[int, int]] = set(); req_dirs: set[pathlib.Path] = set()
+    for p in input_paths:
+        file_res.add(_safe_resolve(p, "input"))
         try:
-            st = p.stat(); inodes.add((st.st_dev, st.st_ino))
+            st = p.stat(); file_ino.add((st.st_dev, st.st_ino))
         except OSError:
             pass
-    return resolved, inodes
-
-
-def _guard_out_path(out_path: pathlib.Path, label: str, resolved: set[pathlib.Path], inodes: set[tuple[int, int]]) -> None:
-    if _safe_resolve(out_path, label) in resolved:
-        raise ParityValidationError(f"{label} collides with protected input/output path: {out_path}")
-    if out_path.exists():
-        if out_path.is_dir():
-            raise ParityValidationError(f"{label} points to an existing directory: {out_path}")
-        st = out_path.stat()
-        if (st.st_dev, st.st_ino) in inodes:
-            raise ParityValidationError(f"{label} collides with protected inode: {out_path}")
+    for label, out_p in file_outputs:
+        res = _safe_resolve(out_p, label)
+        if res in file_res:
+            raise ParityValidationError(f"{label} collides with protected input/output path: {out_p}")
+        if out_p.exists():
+            if out_p.is_dir():
+                raise ParityValidationError(f"{label} points to an existing directory: {out_p}")
+            st = out_p.stat()
+            if (st.st_dev, st.st_ino) in file_ino:
+                raise ParityValidationError(f"{label} collides with protected inode: {out_p}")
+            file_ino.add((st.st_dev, st.st_ino))
+        file_res.add(res); req_dirs.update(res.parents)
+    for label, d_p in dir_outputs:
+        d_res = _safe_resolve(d_p, label)
+        if (d_p.exists() and not d_p.is_dir()) or (d_p.is_symlink() and not d_p.exists()):
+            raise ParityValidationError(f"{label} is not a usable directory: {d_p}")
+        req_dirs.add(d_res); req_dirs.update(d_res.parents)
+    for label, raw_p in (*file_outputs, *dir_outputs):
+        for anc in raw_p.parents:
+            if anc.is_symlink() and not anc.exists():
+                raise ParityValidationError(f"{label} parent is a dangling symlink: {anc}")
+    if file_res & req_dirs:
+        raise ParityValidationError(f"path role conflict (required as both file and directory): {sorted(file_res & req_dirs)[0]}")
+    for d in req_dirs:
+        if d.exists():
+            if not d.is_dir() or ((st := d.stat()) and (st.st_dev, st.st_ino) in file_ino):
+                raise ParityValidationError(f"required directory conflicts with file/inode: {d}")
 
 
 def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
@@ -754,22 +772,23 @@ def _write_text_atomic(out_path: pathlib.Path, payload: str) -> None:
 def _render_diff_images(
     *, video_path: pathlib.Path | None, render_dir: pathlib.Path | None, top_k_frames: list[dict[str, Any]],
     ref: OfflineStream, got: OfflineStream, pair_by: str, pts_origin: str,
-    protected: tuple[set[pathlib.Path], set[tuple[int, int]]] | None = None,
+    output_plan: tuple[list[pathlib.Path], list[tuple[str, pathlib.Path]]] | None = None,
 ) -> dict[str, Any]:
+    planned: list[tuple[dict[str, Any], OfflineFrame, OfflineFrame, pathlib.Path]] = []
+    if render_dir is not None:
+        ref_map, got_map = {f.presentation_index: f for f in ref.frames}, {f.presentation_index: f for f in got.frames}
+        planned = [
+            (item, rf, got_map[item["got_presentation_index"]], render_dir / f"diff_ref{rf.presentation_index}_got{item['got_presentation_index']}.png")
+            for item in top_k_frames
+            if (rf := ref_map[item["ref_presentation_index"]]).media_pts_ns is not None
+        ]
+    in_paths = list(output_plan[0]) if output_plan is not None else []
+    file_outs = (list(output_plan[1]) if output_plan is not None else []) + [("diff_image", out_png) for _, _, _, out_png in planned]
+    dir_outs = [("--render-diff-dir", render_dir)] if render_dir is not None else []
+    if file_outs or dir_outs:
+        _validate_output_plan(in_paths, file_outs, dir_outs)
     if render_dir is None:
         return {"status": "disabled", "reason": None, "rendered": []}
-    ref_map, got_map = {f.presentation_index: f for f in ref.frames}, {f.presentation_index: f for f in got.frames}
-    planned = [
-        (item, rf, got_map[item["got_presentation_index"]], render_dir / f"diff_ref{rf.presentation_index}_got{item['got_presentation_index']}.png")
-        for item in top_k_frames
-        if (rf := ref_map[item["ref_presentation_index"]]).media_pts_ns is not None
-    ]
-    seen_res = set(protected[0]) if protected is not None else set()
-    seen_ino = set(protected[1]) if protected is not None else set()
-    for _, _, _, out_png in planned:
-        _guard_out_path(out_png, "diff_image", seen_res, seen_ino)
-        r2, i2 = _collect_file_ids([out_png])
-        seen_res |= r2; seen_ino |= i2
     if video_path is None or not video_path.is_file():
         return {"status": "skipped", "reason": "missing --video file", "rendered": []}
     if shutil.which("ffmpeg") is None:
@@ -885,7 +904,7 @@ def compare_streams(
     gate_max_count_diff: int | None = None, gate_class_agree: float | None = None,
     gate_score_mae: float | None = None, allow_empty_gate: bool = False, top_k: int = 10,
     gt_data: GtDataset | None = None, video_path: pathlib.Path | None = None, render_diff_dir: pathlib.Path | None = None,
-    protected_files: tuple[set[pathlib.Path], set[tuple[int, int]]] | None = None,
+    output_plan: tuple[list[pathlib.Path], list[tuple[str, pathlib.Path]]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if pair_by not in ("pts", "index") or pts_origin not in ("absolute", "first") or duplicate_pts not in ("fail", "rank"):
         raise ParityValidationError("invalid pair_by/pts_origin/duplicate_pts")
@@ -950,7 +969,7 @@ def compare_streams(
             "delta_map50": (gm["map50"] - rm["map50"]) if (gm["map50"] is not None and rm["map50"] is not None) else None,
             "delta_map50_95": (gm["map50_95"] - rm["map50_95"]) if (gm["map50_95"] is not None and rm["map50_95"] is not None) else None,
         }
-    diff_render = _render_diff_images(video_path=video_path, render_dir=render_diff_dir, top_k_frames=top_k_frames, ref=ref, got=got, pair_by=pair_by, pts_origin=pts_origin, protected=protected_files)
+    diff_render = _render_diff_images(video_path=video_path, render_dir=render_diff_dir, top_k_frames=top_k_frames, ref=ref, got=got, pair_by=pair_by, pts_origin=pts_origin, output_plan=output_plan)
     exit_code = 1 if not q_pass else (0 if (a_pass or diagnostic_exit_zero) else 1)
     strict_verified = bool(q_pass and a_pass)
     smeta = lambda s: {"stream_id": s.stream_id, "stream_epoch": s.stream_epoch, "src_w": s.src_w, "src_h": s.src_h, "total_frames": len(s.frames), "frame_completeness": s.frame_completeness, "pts_source": s.pts_source}
@@ -1024,12 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
         got = load_offline_stream(args.got, "got", args.stream_id, args.stream_epoch, allow_sparse=args.allow_sparse)
         gt_data = load_gt(args.gt, args.gt_frame_map, args.gt_class_map, ref.src_w, ref.src_h) if args.gt is not None else None
         in_paths = [p for p in (args.ref, args.got, args.gt, args.gt_frame_map, args.gt_class_map, args.video) if p is not None]
-        prot_res, prot_ino = _collect_file_ids(in_paths)
-        for lbl, out_p in (("--json-out", args.json_out), ("--md-out", args.md_out)):
-            if out_p is not None:
-                _guard_out_path(out_p, lbl, prot_res, prot_ino)
-                r2, i2 = _collect_file_ids([out_p])
-                prot_res |= r2; prot_ino |= i2
+        rep_outs = [(lbl, p) for lbl, p in (("--json-out", args.json_out), ("--md-out", args.md_out)) if p is not None]
         exit_code, report = compare_streams(
             ref, got, pair_by=args.pair_by, pts_origin=eff_origin, pts_tol_ns=tol_ns, duplicate_pts=args.duplicate_pts,
             allow_origin_shift=args.allow_origin_shift, allow_sparse=args.allow_sparse,
@@ -1037,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
             match_iou=args.match_iou, gate_iou_p10=args.gate_iou_p10, gate_max_count_diff=args.gate_max_count_diff,
             gate_class_agree=args.gate_class_agree, gate_score_mae=args.gate_score_mae,
             allow_empty_gate=args.allow_empty_gate, top_k=args.top_k, gt_data=gt_data,
-            video_path=args.video, render_diff_dir=args.render_diff_dir, protected_files=(prot_res, prot_ino),
+            video_path=args.video, render_diff_dir=args.render_diff_dir, output_plan=(in_paths, rep_outs),
         )
         if args.json_out is not None:
             _write_text_atomic(args.json_out, json.dumps(report, indent=2, allow_nan=False) + "\n")
