@@ -328,24 +328,20 @@ def _resolve_geom(
     c_py = _parse_float(cli_pad_y, "--pad-y") if cli_pad_y is not None else None
     pad_y = _merge_opt("pad-y", c_py, m_py, is_float=True)
 
-    explicit = [scale is not None, pad_x is not None, pad_y is not None]
     if model_h is not None and model_w is not None and align is not None:
         cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
         if ((scale is not None and not math.isclose(scale, cs, rel_tol=1e-9, abs_tol=0.0))
                 or (pad_x is not None and not math.isclose(pad_x, cpx, rel_tol=1e-9, abs_tol=1e-9))
                 or (pad_y is not None and not math.isclose(pad_y, cpy, rel_tol=1e-9, abs_tol=1e-9))):
             raise ImportValidationError("contradictory dual geometry: explicit scale/pad disagrees with model_hw + align")
+        scale = cs if scale is None else scale
+        pad_x = cpx if pad_x is None else pad_x
+        pad_y = cpy if pad_y is None else pad_y
     if coord_space != "model_canvas_px":
         return None
-    if any(explicit):
-        if not all(explicit):
-            raise ImportValidationError("model_canvas_px explicit geometry requires scale, pad_x, and pad_y")
-        assert scale is not None and pad_x is not None and pad_y is not None
-        return InvGeom(src_w, src_h, model_w, model_h, scale, pad_x, pad_y, align)
-    if model_h is None or model_w is None or align is None:
+    if scale is None or pad_x is None or pad_y is None:
         raise ImportValidationError("coord_space=model_canvas_px requires (model_hw [H, W] + align) or explicit (scale, pad_x, pad_y)")
-    cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
-    return InvGeom(src_w, src_h, model_w, model_h, cs, cpx, cpy, align)
+    return InvGeom(src_w, src_h, model_w, model_h, scale, pad_x, pad_y, align)
 
 
 def _parse_kpts(raw: Any, ctx: str, *, allow_ult_dict: bool = False) -> list[tuple[float, float, float]] | None:

@@ -382,17 +382,29 @@ def test_r2_null_meta_geom_across_coord_spaces_and_decimal_nonneg_wh(tmp_path: p
     assert json.loads(oz.read_text(encoding="utf-8").splitlines()[-1])["degenerate_boxes_dropped"] == 1
 
 
-@pytest.mark.parametrize("cs", ["source_px", "source_norm"])
-@pytest.mark.parametrize("flag,val", [("--scale", "1"), ("--pad-x", "5"), ("--pad-y", "5")])
-def test_r3_partial_explicit_geom_conflict_across_coord_spaces(tmp_path: pathlib.Path, cs: str, flag: str, val: str):
-    box = [10, 10, 30, 30] if cs == "source_px" else [0.1, 0.1, 0.3, 0.3]
+@pytest.mark.parametrize("cs,box", [
+    ("source_px", [10, 10, 30, 30]), ("source_norm", [0.1, 0.1, 0.3, 0.3]), ("model_canvas_px", [64, 64, 192, 192]),
+])
+@pytest.mark.parametrize("bad_args,ok_args", [
+    (["--scale", "1"], ["--scale", "6.4"]),
+    (["--pad-x", "5"], ["--pad-x", "0"]),
+    (["--pad-y", "5"], ["--pad-y", "0"]),
+    (["--scale", "6.4", "--pad-x", "5"], ["--scale", "6.4", "--pad-x", "0"]),
+])
+def test_r3_r4_partial_explicit_geom_across_all_coord_spaces(
+    tmp_path: pathlib.Path, cs: str, box: list[float], bad_args: list[str], ok_args: list[str],
+):
     in_p = _write_jsonl(tmp_path / "in.jsonl", [{"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 1.0, "bbox": box}]}])
     mp = tmp_path / "m.json"; mp.write_text(json.dumps({"coord_space": cs, "model_hw": [640, 640], "align": "center"}), encoding="utf-8")
     out_p = tmp_path / "o.jsonl"; out_p.write_text("old\n", encoding="utf-8")
-    assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(out_p), "--src-w", "100", "--src-h", "100", flag, val).returncode == 2
+    assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(out_p), "--src-w", "100", "--src-h", "100", *bad_args).returncode == 2
     assert out_p.read_text(encoding="utf-8") == "old\n"
-    if flag == "--scale":
-        assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(tmp_path / "ok.jsonl"), "--src-w", "100", "--src-h", "100", "--scale", "6.4").returncode == 0
+    ok_p = tmp_path / "ok.jsonl"
+    assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(ok_p), "--src-w", "100", "--src-h", "100", *ok_args).returncode == 0
+    assert json.loads(ok_p.read_text(encoding="utf-8").splitlines()[0])["detections"][0]["box"] == [0.1, 0.1, 0.3, 0.3]
+    if cs == "model_canvas_px":
+        assert _run_imp("--format", "external", "--in", str(in_p), "--coord-space", cs, "--out", str(out_p), "--src-w", "100", "--src-h", "100", *ok_args).returncode == 2
+        assert out_p.read_text(encoding="utf-8") == "old\n"
 
 
 @pytest.mark.parametrize("fmt,tpl", [
