@@ -87,13 +87,31 @@ def _reject_const(token: str) -> Any:
     raise ParityValidationError(f"non-finite JSON constant not allowed: {token!r}")
 
 
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ParityValidationError(f"duplicate JSON object key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _read_text(path: pathlib.Path, desc: str) -> str:
+    if not path.is_file():
+        raise ParityValidationError(f"missing {desc}: {path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ParityValidationError(f"cannot read {desc} {path}: {exc}") from exc
+
+
 def _loads_strict(text: str, desc: str) -> Any:
     try:
-        return json.loads(text, parse_constant=_reject_const)
+        return json.loads(text, parse_constant=_reject_const, object_pairs_hook=_no_dup_pairs)
     except ParityValidationError:
         raise
-    except json.JSONDecodeError as exc:
-        raise ParityValidationError(f"{desc}: invalid JSON: {exc}") from exc
+    except (json.JSONDecodeError, ValueError, OverflowError) as exc:
+        raise ParityValidationError(f"{desc}: invalid JSON/number: {exc}") from exc
 
 
 def _parse_int(val: Any, name: str, *, min_val: int | None = None, max_val: int | None = None) -> int:
@@ -107,7 +125,10 @@ def _parse_int(val: Any, name: str, *, min_val: int | None = None, max_val: int 
 def _parse_float(val: Any, name: str, *, min_val: float | None = None, max_val: float | None = None) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ParityValidationError(f"{name} must be a finite number, got {val!r}")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ParityValidationError(f"{name} overflows float64: {val!r}") from exc
     if not math.isfinite(fval):
         raise ParityValidationError(f"{name} must be finite, got {val!r}")
     if (min_val is not None and fval < min_val) or (max_val is not None and fval > max_val):
@@ -233,13 +254,11 @@ def _parse_stream_frames(rows: list[tuple[int, dict[str, Any]]], side: str) -> t
     return frames, exp_w, exp_h, frame_ps
 
 
-def load_offline_stream(path: pathlib.Path, side: str, stream_id: str | None = None, stream_epoch: int | None = None) -> OfflineStream:
-    if not path.is_file():
-        raise ParityValidationError(f"{side}: missing file {path}")
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ParityValidationError(f"{side}: cannot read {path}: {exc}") from exc
+def load_offline_stream(
+    path: pathlib.Path, side: str, stream_id: str | None = None,
+    stream_epoch: int | None = None, *, allow_sparse: bool = False,
+) -> OfflineStream:
+    text = _read_text(path, f"{side} file")
     records: list[tuple[int, dict[str, Any]]] = []
     for ln, raw in enumerate(text.splitlines(), 1):
         if not raw.strip():
@@ -276,8 +295,11 @@ def load_offline_stream(path: pathlib.Path, side: str, stream_id: str | None = N
                 raise ParityValidationError(f"{side} line {eof_ln}: invalid eof.preprocess.pts_source {ps!r}")
             eof_ps = ps
     frames, exp_w, exp_h, frame_ps = _parse_stream_frames(selected[:-1], side)
-    if comp != "unverified_sparse" and any(f.presentation_index != i for i, f in enumerate(frames)):
-        raise ParityValidationError(f"{side}: non-sparse stream has non-contiguous presentation_index")
+    if any(f.presentation_index != i for i, f in enumerate(frames)):
+        if comp != "unverified_sparse":
+            raise ParityValidationError(f"{side}: non-sparse stream has non-contiguous presentation_index")
+        if not allow_sparse:
+            raise ParityValidationError(f"{side}: gapped presentation_index requires --allow-sparse")
     if len(frame_ps) > 1:
         raise ParityValidationError(f"{side}: inconsistent frame pts_source {sorted(frame_ps)}")
     fps = next(iter(frame_ps)) if frame_ps else None
@@ -463,9 +485,7 @@ def _parse_cat_map(raw: Any, ctx: str) -> dict[int, int]:
 
 
 def _load_gt_maps(frame_map_path: pathlib.Path, class_map_path: pathlib.Path | None) -> tuple[str, dict[int, Any], dict[int, int] | None]:
-    if not frame_map_path.is_file():
-        raise ParityValidationError(f"missing --gt-frame-map file: {frame_map_path}")
-    obj = _loads_strict(frame_map_path.read_text(encoding="utf-8"), str(frame_map_path))
+    obj = _loads_strict(_read_text(frame_map_path, "--gt-frame-map"), str(frame_map_path))
     raw_frames = obj.get("frames", obj.get("image_id_to_frame", obj.get("images"))) if isinstance(obj, dict) else None
     if not isinstance(raw_frames, dict) or not raw_frames:
         raise ParityValidationError(f"{frame_map_path}: requires non-empty 'frames' mapping")
@@ -487,9 +507,7 @@ def _load_gt_maps(frame_map_path: pathlib.Path, class_map_path: pathlib.Path | N
     in_map = _parse_cat_map(raw_in, f"{frame_map_path}.category_map") if raw_in is not None else None
     cli_map: dict[int, int] | None = None
     if class_map_path is not None:
-        if not class_map_path.is_file():
-            raise ParityValidationError(f"missing --gt-class-map file: {class_map_path}")
-        cli_map = _parse_cat_map(_loads_strict(class_map_path.read_text(encoding="utf-8"), str(class_map_path)), str(class_map_path))
+        cli_map = _parse_cat_map(_loads_strict(_read_text(class_map_path, "--gt-class-map"), str(class_map_path)), str(class_map_path))
     if in_map is not None and cli_map is not None and in_map != cli_map:
         raise ParityValidationError("conflicting category maps between --gt-frame-map and --gt-class-map")
     assert key_mode is not None
@@ -537,9 +555,7 @@ def _load_gt_coco(coco: dict[str, Any], gt_path: pathlib.Path, frame_map_path: p
 
 
 def load_gt(gt_path: pathlib.Path, frame_map_path: pathlib.Path | None, class_map_path: pathlib.Path | None, stream_w: int, stream_h: int) -> GtDataset:
-    if not gt_path.is_file():
-        raise ParityValidationError(f"missing --gt file: {gt_path}")
-    text = gt_path.read_text(encoding="utf-8")
+    text = _read_text(gt_path, "--gt")
     if not text.strip():
         raise ParityValidationError(f"empty --gt file: {gt_path}")
     try:
@@ -557,6 +573,8 @@ def load_gt(gt_path: pathlib.Path, frame_map_path: pathlib.Path | None, class_ma
         obj = _loads_strict(raw.strip(), f"{gt_path}:{ln}")
         if not isinstance(obj, dict) or ("schema" in obj and obj["schema"] != "vb.gt-frame/1"):
             raise ParityValidationError(f"{gt_path}:{ln}: invalid GT row/schema")
+        if "coord_space" in obj and obj["coord_space"] != "source_norm_xyxy":
+            raise ParityValidationError(f"{gt_path}:{ln}: unsupported GT coord_space {obj['coord_space']!r} (expected 'source_norm_xyxy')")
         mode, key = _parse_gt_image_key(obj, f"{gt_path}:{ln}")
         if key_mode is None:
             key_mode = mode
@@ -696,7 +714,9 @@ def _render_diff_images(
         if rf.media_pts_ns is None:
             continue
         out_png = render_dir / f"diff_ref{rf.presentation_index}_got{gf.presentation_index}.png"
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
+        if out_png.exists():
+            out_png.unlink()
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
@@ -809,10 +829,30 @@ def compare_streams(
     gate_score_mae = _parse_float(gate_score_mae, "--gate-score-mae", min_val=0.0) if gate_score_mae is not None else None
     if (ref.src_w, ref.src_h) != (got.src_w, got.src_h):
         raise ParityValidationError(f"source dims differ: ref={ref.src_w}x{ref.src_h} vs got={got.src_w}x{got.src_h}")
+    for side_name, st in (("ref", ref), ("got", got)):
+        if any(f.presentation_index != i for i, f in enumerate(st.frames)):
+            if st.frame_completeness != "unverified_sparse":
+                raise ParityValidationError(f"{side_name}: non-sparse stream has non-contiguous presentation_index")
+            if not allow_sparse:
+                raise ParityValidationError(f"{side_name}: gapped presentation_index requires --allow-sparse")
+
+    def _has_dup_nonnull(frames: tuple[OfflineFrame, ...]) -> bool:
+        prev: int | None = None
+        for f in frames:
+            if f.media_pts_ns is not None:
+                if prev is not None and f.media_pts_ns == prev:
+                    return True
+                prev = f.media_pts_ns
+        return False
+
+    has_dup_pre = _has_dup_nonnull(ref.frames) or _has_dup_nonnull(got.frames)
+    if has_dup_pre and pts_tol_ns > 0:
+        raise ParityValidationError("duplicate PTS present with tol > 0: ambiguous pairing rejected")
 
     if pair_by == "index":
         got_by_idx = {f.presentation_index: j for j, f in enumerate(got.frames)}
-        pairs, has_dup, unauth_dup = [(i, got_by_idx[f.presentation_index]) for i, f in enumerate(ref.frames) if f.presentation_index in got_by_idx], False, False
+        pairs = [(i, got_by_idx[f.presentation_index]) for i, f in enumerate(ref.frames) if f.presentation_index in got_by_idx]
+        has_dup, unauth_dup = has_dup_pre, (has_dup_pre and duplicate_pts != "rank")
     else:
         if any(f.media_pts_ns is None or f.media_pts_ns < 0 for f in ref.frames) or any(f.media_pts_ns is None or f.media_pts_ns < 0 for f in got.frames):
             raise ParityValidationError("--pair-by pts requires non-null non-negative media_pts_ns")
@@ -841,10 +881,11 @@ def compare_streams(
         }
     diff_render = _render_diff_images(video_path=video_path, render_dir=render_diff_dir, top_k_frames=top_k_frames, ref=ref, got=got, pair_by=pair_by, pts_origin=pts_origin)
     exit_code = 1 if not q_pass else (0 if (a_pass or diagnostic_exit_zero) else 1)
+    strict_verified = bool(q_pass and a_pass)
     smeta = lambda s: {"stream_id": s.stream_id, "stream_epoch": s.stream_epoch, "src_w": s.src_w, "src_h": s.src_h, "total_frames": len(s.frames), "frame_completeness": s.frame_completeness, "pts_source": s.pts_source}
     return exit_code, {
-        "schema": "vb.parity-report/1", "exit_code": exit_code, "strict_verified": a_pass, "alignment_pass": a_pass,
-        "quality_gate_pass": q_pass, "diagnostic_exit_zero": diagnostic_exit_zero,
+        "schema": "vb.parity-report/1", "exit_code": exit_code, "strict_verified": strict_verified, "alignment_pass": a_pass,
+        "quality_gates_pass": q_pass, "diagnostic_exit_zero": diagnostic_exit_zero,
         "config": {"pair_by": pair_by, "pts_origin": pts_origin, "pts_tol_ns": pts_tol_ns, "duplicate_pts": duplicate_pts, "match_iou": match_iou},
         "streams": {"ref": smeta(ref), "got": smeta(got)},
         "alignment": {"paired_frames": len(pairs), "ref_frames": len(ref.frames), "got_frames": len(got.frames), "frame_pair_rate": pair_rate, "has_duplicate_pts": has_dup, "unauthorized_duplicate_pts": unauth_dup, "failures": a_fail},
@@ -861,7 +902,7 @@ def format_markdown(report: dict[str, Any]) -> str:
     al, m = report["alignment"], report["metrics"]
     lines = [
         "# VB Offline Parity Report", "",
-        f"- **Exit code**: `{report['exit_code']}` | **Strict**: `{report['strict_verified']}` | **Alignment**: `{report['alignment_pass']}` | **Quality**: `{report['quality_gate_pass']}`",
+        f"- **Exit code**: `{report['exit_code']}` | **Strict**: `{report['strict_verified']}` | **Alignment**: `{report['alignment_pass']}` | **Quality**: `{report['quality_gates_pass']}`",
         f"- **Frame pair rate**: `{al['paired_frames']}/{max(al['ref_frames'], al['got_frames'])}` (`{al['frame_pair_rate']:.4f}`)", "",
         "| Metric | Value |", "|---|---|",
         f"| abs_count_diff (mean/p95/max/exact) | {_fmt_opt(m['abs_count_diff']['mean'])} / {_fmt_opt(m['abs_count_diff']['p95'])} / {_fmt_opt(m['abs_count_diff']['max'])} / {_fmt_opt(m['abs_count_diff']['exact_match_rate'])} |",
@@ -904,10 +945,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.pts_tol_ns is not None and args.pts_tol_ms is not None:
             raise ParityValidationError("cannot specify both --pts-tol-ns and --pts-tol-ms")
+        if args.gt is None and (args.gt_frame_map is not None or args.gt_class_map is not None):
+            raise ParityValidationError("--gt-frame-map / --gt-class-map require --gt")
         tol_ns = _parse_tol_ms_to_ns(args.pts_tol_ms) if args.pts_tol_ms is not None else (_parse_int(args.pts_tol_ns, "--pts-tol-ns", min_val=0, max_val=MAX_INT64) if args.pts_tol_ns is not None else 0)
         eff_origin = args.pts_origin if args.pts_origin is not None else ("first" if args.allow_origin_shift else "absolute")
-        ref = load_offline_stream(args.ref, "ref", args.stream_id, args.stream_epoch)
-        got = load_offline_stream(args.got, "got", args.stream_id, args.stream_epoch)
+        ref = load_offline_stream(args.ref, "ref", args.stream_id, args.stream_epoch, allow_sparse=args.allow_sparse)
+        got = load_offline_stream(args.got, "got", args.stream_id, args.stream_epoch, allow_sparse=args.allow_sparse)
         gt_data = load_gt(args.gt, args.gt_frame_map, args.gt_class_map, ref.src_w, ref.src_h) if args.gt is not None else None
         exit_code, report = compare_streams(
             ref, got, pair_by=args.pair_by, pts_origin=eff_origin, pts_tol_ns=tol_ns, duplicate_pts=args.duplicate_pts,
@@ -920,11 +963,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            args.json_out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
         if args.md_out is not None:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
             args.md_out.write_text(format_markdown(report), encoding="utf-8")
-    except (ParityValidationError, OSError) as exc:
+    except (ParityValidationError, OSError, ValueError, OverflowError) as exc:
         print(f"vb_parity: error: {exc}", file=sys.stderr)
         return 2
     al, m = report["alignment"], report["metrics"]
