@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -24,6 +25,7 @@
 #include "check.h"
 #include "cpu_backend.h"
 #include "dev_tensor.h"
+#include "sources/file_url.h"
 #include "vb/backend.h"
 #include "vb/json.h"
 #include "vb/post.h"
@@ -41,6 +43,15 @@ double mono_s() {
 }
 
 #if defined(VB_WITH_GST)
+std::filesystem::path make_temp_dir(const char* tag) {
+    std::string tmpl = std::string("/tmp/vb_cpu_") + tag + "_XXXXXX";
+    std::vector<char> tbuf(tmpl.begin(), tmpl.end());
+    tbuf.push_back('\0');
+    char* td = ::mkdtemp(tbuf.data());
+    CHECK(td != nullptr);
+    return std::filesystem::path(td);
+}
+
 // Writes a tiny Matroska clip with the GStreamer command line tool so the uri
 // code path can be exercised end to end (the test target has no GStreamer
 // headers of its own). False when the tool is unavailable or failed.
@@ -167,6 +178,7 @@ int main(int argc, char** argv) {
         CHECK(hw.second == fx.at("model_h").get<int>());
         CHECK(backend->model_sha256().size() == 64);
         CHECK(backend->caps().max_batch == 1);
+        CHECK(!backend->caps().file_source);
 
         auto ctx = backend->create_context(0, err);
         CHECK(ctx != nullptr);
@@ -314,27 +326,22 @@ int main(int argc, char** argv) {
                 CHECK(f.host != nullptr);
                 CHECK(f.seq == expect_seq++);
                 ++frames;
-            } else if (rc == -1) {
+            } else if (rc == vb::FrameSource::kReadEof) {
                 eos = 1;
-                // After EOS every read must keep reporting stream loss (-1).
-                for (int k = 0; k < 3; ++k) CHECK(src->read(f, 100) == -1);
+                // After EOS every read must keep reporting sticky kReadEof (-2).
+                for (int k = 0; k < 3; ++k) CHECK(src->read(f, 100) == vb::FrameSource::kReadEof);
                 break;
             }
         }
         CHECK(frames >= 3);
         CHECK(eos == 1);
-        // Regression: try_pull_sample returns NULL *immediately* once the
-        // appsink is EOS, so a read() that only consulted the bus could answer
-        // "no frame yet" in a tight loop while the EOS message was still in
-        // flight. EOS must be reported as soon as the sink says so, not after
-        // the caller burns its budget: at most a couple of idle polls.
         CHECK(idle <= 3);
         src->close();
         CHECK(std::string(src->decode_path()) == "sw");
-        std::printf("C1: gst source delivered %d frames + EOS\n", frames);
+        std::printf("C1: gst source delivered %d frames + sticky kReadEof(-2)\n", frames);
     }
 
-    // ---- Part C2: C1 — a launch string is a dev-mode affordance ----
+    // ---- Part C2: launch string gate + controlled file admission vs corrupt open ----
     {
         std::string err;
         vb::StreamSpec spec;
@@ -352,60 +359,80 @@ int main(int argc, char** argv) {
         err.clear();
         CHECK(vb::make_gst_source(evil, err) == nullptr);
         CHECK(!err.empty());
-        // The url is applied as a property: a uri that cannot decode must fail
-        // open() itself, not report success and fail later through reconnect.
+
+        // C2a: nonexistent / unauthorized file:/// fails at admission (make_gst_source == nullptr).
         vb::StreamSpec missing;
         missing.url = "file:///nonexistent/vb_no_such_clip.mkv";
         err.clear();
-        auto dead = vb::make_gst_source(missing, err);
+        CHECK(vb::make_gst_source(missing, err) == nullptr);
+        CHECK(!err.empty());
+
+        // C2b: existing corrupt regular file inside VB_ALLOW_FILE_DIR passes admission
+        // but fails open() cleanly within the bounded open timeout.
+        const std::filesystem::path dir = make_temp_dir("c2");
+        const std::filesystem::path corrupt = dir / "corrupt.mp4";
+        { std::ofstream cf(corrupt, std::ios::binary); cf << "not-a-valid-video-container-bytes"; }
+        ::setenv("VB_ALLOW_FILE_DIR", dir.c_str(), 1);
+        CHECK(vb::reload_allow_file_dir(&err));
+        vb::StreamSpec bad_file;
+        bad_file.url = "file://" + corrupt.string();
+        auto dead = vb::make_gst_source(bad_file, err);
         CHECK(dead != nullptr);
         if (dead) {
             const double t0 = mono_s();
             const bool opened = dead->open(err);
             const double dt = mono_s() - t0;
-            if (opened) {
-                std::fprintf(stderr, "undecodable uri reported open\n");
-                return 1;
-            }
+            if (opened) { std::fprintf(stderr, "corrupt regular file reported open\n"); return 1; }
             CHECK(!err.empty());
-            CHECK(dt < vb::kGstOpenTimeoutS + 2.0);  // bounded, not a hang
+            CHECK(dt < vb::kGstOpenTimeoutS + 2.0);
             dead->close();
         }
-        std::printf("C2: production refuses launch strings; open() fails on a dead uri\n");
+        ::unsetenv("VB_ALLOW_FILE_DIR");
+        vb::reload_allow_file_dir();
+        std::filesystem::remove_all(dir);
+        std::printf("C2: production gate, missing admission reject & corrupt open() fail OK\n");
     }
 
-    // ---- Part C3: uri path end to end (uridecodebin + property url) ----
+    // ---- Part C3: controlled file:/// path end to end (zero soft SKIP) ----
     {
-        const std::string clip = "/tmp/vb_gst_source_test.mkv";
+        const std::filesystem::path dir = make_temp_dir("c3");
+        const std::string clip = (dir / "vb_gst_source_test.mkv").string();
         if (!make_test_clip(clip)) {
-            std::printf("C3: SKIP (gst-launch-1.0 unavailable, no clip to read)\n");
-        } else {
-            std::string err;
-            vb::StreamSpec spec;
-            spec.url = "file://" + clip;
-            auto src = vb::make_gst_source(spec, err);
-            CHECK(src != nullptr);
-            if (!src) {
-                std::fprintf(stderr, "uri source: %s\n", err.c_str());
+            std::fprintf(stderr, "C3: failed to generate clip with gst-launch-1.0\n");
+            std::filesystem::remove_all(dir);
+            return 1;
+        }
+        std::string err;
+        ::setenv("VB_ALLOW_FILE_DIR", dir.c_str(), 1);
+        CHECK(vb::reload_allow_file_dir(&err));
+        vb::StreamSpec spec;
+        spec.url = "file://" + clip;
+        auto src = vb::make_gst_source(spec, err);
+        CHECK(src != nullptr);
+        if (!src) { std::fprintf(stderr, "uri source: %s\n", err.c_str()); return 1; }
+        CHECK(src->open(err));
+        int frames = 0;
+        bool saw_eof = false;
+        vb::FrameBuf f;
+        for (int i = 0; i < 400; ++i) {
+            int rc = src->read(f, 2000);
+            if (rc == vb::FrameSource::kReadFrame) {
+                CHECK(f.w == 64 && f.h == 48 && f.fmt == vb::PixFmt::RGB888);
+                ++frames;
+            } else if (rc == vb::FrameSource::kReadEof) {
+                saw_eof = true;
+                break;
+            } else if (rc < 0) {
+                std::fprintf(stderr, "C3: unexpected read error %d\n", rc);
                 return 1;
             }
-            CHECK(src->open(err));
-            int frames = 0;
-            vb::FrameBuf f;
-            for (int i = 0; i < 200 && frames < 30; ++i) {
-                int rc = src->read(f, 2000);
-                if (rc == 1) {
-                    CHECK(f.w == 64 && f.h == 48 && f.fmt == vb::PixFmt::RGB888);
-                    ++frames;
-                } else if (rc == -1) {
-                    break;
-                }
-            }
-            CHECK(frames >= 1);
-            src->close();
-            ::unlink(clip.c_str());
-            std::printf("C3: uri source delivered %d frames\n", frames);
         }
+        CHECK(saw_eof && frames == 30);
+        src->close();
+        ::unsetenv("VB_ALLOW_FILE_DIR");
+        vb::reload_allow_file_dir();
+        std::filesystem::remove_all(dir);
+        std::printf("C3: controlled file source delivered %d frames + kReadEof(-2)\n", frames);
     }
 #endif
 

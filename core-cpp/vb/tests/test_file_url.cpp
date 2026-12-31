@@ -15,6 +15,7 @@
 
 #include "check.h"
 #include "sources/file_url.h"
+#include "sources/gst_source.h"
 
 namespace fs = std::filesystem;
 
@@ -81,6 +82,8 @@ void test_lexical_and_no_dev_fallback() {
     };
     for (const char* u : bad_file_urls) {
         CHECK(!vb::parse_file_uri(u, path, err) && !err.empty());
+        std::string cerr;
+        CHECK(vb::classify_source_url(u, cerr) == vb::SourceUrlKind::Rejected && !cerr.empty());
     }
 
     CHECK(vb::parse_file_uri("FILE:///tmp/sub/clip%20name.mp4", path, err));

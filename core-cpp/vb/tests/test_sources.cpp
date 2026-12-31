@@ -11,12 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "check.h"
 #include "dev_tensor.h"
 #include "snapshot.h"
+#include "sources/file_url.h"
 #include "sources/gst_source.h"
 #include "sources/synthetic.h"
 #include "vb/backend.h"
@@ -76,7 +79,38 @@ void test_synthetic_size_bounds() {
 // ---- C1: GStreamer url policy ----
 
 void test_source_url_policy() {
+    struct EnvRestore {
+        std::string key;
+        bool had = false;
+        std::string old;
+        explicit EnvRestore(const char* k) : key(k) {
+            if (const char* v = std::getenv(k)) { had = true; old = v; }
+        }
+        ~EnvRestore() {
+            if (had) ::setenv(key.c_str(), old.c_str(), 1);
+            else ::unsetenv(key.c_str());
+            if (key == "VB_ALLOW_FILE_DIR") vb::reload_allow_file_dir();
+        }
+    };
+    EnvRestore prod_guard("VB_PRODUCTION");
+    EnvRestore allow_guard("VB_ALLOW_FILE_DIR");
     ::unsetenv("VB_PRODUCTION");
+    ::unsetenv("VB_ALLOW_FILE_DIR");
+    vb::reload_allow_file_dir();
+
+    std::string tmpl = "/tmp/vb_src_policy_XXXXXX";
+    std::vector<char> tbuf(tmpl.begin(), tmpl.end());
+    tbuf.push_back('\0');
+    char* td = ::mkdtemp(tbuf.data());
+    CHECK(td != nullptr);
+    const std::filesystem::path allow_dir(td);
+    const std::filesystem::path clip = allow_dir / "clip.mp4";
+    {
+        std::ofstream f(clip, std::ios::binary);
+        f << "stub";
+    }
+    const std::string allowed_file_url = "file://" + clip.string();
+
     std::string err;
 
     CHECK(vb::classify_source_url("rtsp://cam.local:554/s1", err) == vb::SourceUrlKind::Uri);
@@ -84,8 +118,18 @@ void test_source_url_policy() {
     CHECK(vb::classify_source_url("rtsps://cam.local/s1", err) == vb::SourceUrlKind::Uri);
     CHECK(vb::classify_source_url("http://cam.local/s.mjpg", err) == vb::SourceUrlKind::Uri);
     CHECK(vb::classify_source_url("https://cam.local/s", err) == vb::SourceUrlKind::Uri);
-    CHECK(vb::classify_source_url("file:///tmp/clip.mp4", err) == vb::SourceUrlKind::Uri);
     CHECK(vb::classify_source_url("RTSP://cam.local/s", err) == vb::SourceUrlKind::Uri);
+
+    // Without VB_ALLOW_FILE_DIR, file:// is rejected.
+    CHECK(vb::classify_source_url(allowed_file_url, err) == vb::SourceUrlKind::Rejected);
+    // With VB_ALLOW_FILE_DIR set, valid regular files inside are allowed;
+    // out-of-dir and malformed file: URIs are rejected and never DevPipeline.
+    ::setenv("VB_ALLOW_FILE_DIR", allow_dir.c_str(), 1);
+    CHECK(vb::reload_allow_file_dir(&err));
+    CHECK(vb::classify_source_url(allowed_file_url, err) == vb::SourceUrlKind::Uri);
+    CHECK(vb::classify_source_url("file:///tmp/outside.mp4", err) == vb::SourceUrlKind::Rejected);
+    CHECK(vb::classify_source_url("file:/tmp/a.mp4", err) == vb::SourceUrlKind::Rejected);
+
     // An element the pipeline grammar should never see: only reachable in dev.
     CHECK(vb::classify_source_url("videotestsrc num-buffers=3", err) ==
           vb::SourceUrlKind::DevPipeline);
@@ -108,7 +152,7 @@ void test_source_url_policy() {
           vb::SourceUrlKind::Rejected);
     CHECK(!err.empty());
     CHECK(vb::classify_source_url("rtsp://cam.local/s1", err) == vb::SourceUrlKind::Uri);
-    CHECK(vb::classify_source_url("file:///tmp/clip.mp4", err) == vb::SourceUrlKind::Uri);
+    CHECK(vb::classify_source_url(allowed_file_url, err) == vb::SourceUrlKind::Uri);
     ::unsetenv("VB_PRODUCTION");
 
     // Control characters cannot be smuggled through either path.
@@ -116,6 +160,8 @@ void test_source_url_policy() {
           vb::SourceUrlKind::Rejected);
     CHECK(vb::classify_source_url(std::string("fakesrc\nfakesink"), err) ==
           vb::SourceUrlKind::Rejected);
+    vb::reset_allow_file_dir_for_test();
+    std::filesystem::remove_all(allow_dir);
     std::printf("gst url: schemes allow-listed, launch strings gated on dev mode\n");
 }
 
