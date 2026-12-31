@@ -700,10 +700,22 @@ def evaluate_coco_map(stream: OfflineStream, gt_data: GtDataset) -> dict[str, An
     }
 
 
+def _safe_resolve(p: pathlib.Path, label: str) -> pathlib.Path:
+    try:
+        if p.is_symlink():
+            try:
+                p.stat()
+            except FileNotFoundError:
+                pass
+        return p.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ParityValidationError(f"{label} invalid path {p}: {exc}") from exc
+
+
 def _collect_file_ids(paths: list[pathlib.Path]) -> tuple[set[pathlib.Path], set[tuple[int, int]]]:
     resolved: set[pathlib.Path] = set(); inodes: set[tuple[int, int]] = set()
     for p in paths:
-        resolved.add(p.resolve())
+        resolved.add(_safe_resolve(p, "path"))
         try:
             st = p.stat(); inodes.add((st.st_dev, st.st_ino))
         except OSError:
@@ -712,9 +724,11 @@ def _collect_file_ids(paths: list[pathlib.Path]) -> tuple[set[pathlib.Path], set
 
 
 def _guard_out_path(out_path: pathlib.Path, label: str, resolved: set[pathlib.Path], inodes: set[tuple[int, int]]) -> None:
-    if out_path.resolve() in resolved:
+    if _safe_resolve(out_path, label) in resolved:
         raise ParityValidationError(f"{label} collides with protected input/output path: {out_path}")
     if out_path.exists():
+        if out_path.is_dir():
+            raise ParityValidationError(f"{label} points to an existing directory: {out_path}")
         st = out_path.stat()
         if (st.st_dev, st.st_ino) in inodes:
             raise ParityValidationError(f"{label} collides with protected inode: {out_path}")
@@ -750,9 +764,12 @@ def _render_diff_images(
         for item in top_k_frames
         if (rf := ref_map[item["ref_presentation_index"]]).media_pts_ns is not None
     ]
-    if protected is not None:
-        for _, _, _, out_png in planned:
-            _guard_out_path(out_png, "diff_image", protected[0], protected[1])
+    seen_res = set(protected[0]) if protected is not None else set()
+    seen_ino = set(protected[1]) if protected is not None else set()
+    for _, _, _, out_png in planned:
+        _guard_out_path(out_png, "diff_image", seen_res, seen_ino)
+        r2, i2 = _collect_file_ids([out_png])
+        seen_res |= r2; seen_ino |= i2
     if video_path is None or not video_path.is_file():
         return {"status": "skipped", "reason": "missing --video file", "rendered": []}
     if shutil.which("ffmpeg") is None:
@@ -767,7 +784,7 @@ def _render_diff_images(
     rendered: list[str] = []
     for item, rf, gf, out_png in planned:
         assert rf.media_pts_ns is not None
-        if out_png.exists():
+        if out_png.is_symlink() or out_png.exists():
             out_png.unlink()
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-copyts", "-i", str(video_path), "-ss", f"{rf.media_pts_ns / 1e9:.6f}", "-frames:v", "1", str(out_png)]
         try:
