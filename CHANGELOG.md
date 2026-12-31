@@ -20,6 +20,10 @@
   when `false`, the supervisor keeps the control session, LWT, and `status`
   publishing, but never subscribes to `cmd/control` (including across
   reconnects) and never runs `_cmd_loop`.
+- TensorRT engine loading (`trt_runner.cpp`) safely strips Ultralytics 4-byte
+  little-endian JSON metadata headers via `trt_plan_header.h` (rejecting raw
+  NUL bytes inside the declared span, with raw plan fallback and preserved
+  whole-file `model_sha256`).
 
 ### retail_core 0.2.1
 

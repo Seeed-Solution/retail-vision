@@ -328,6 +328,11 @@ if(VB_TESTS)
     target_link_libraries(test_class_groups PRIVATE vb_algo)
     add_test(NAME class_groups COMMAND test_class_groups)
 
+    add_executable(test_trt_plan_header tests/test_trt_plan_header.cpp)
+    target_include_directories(test_trt_plan_header PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/backends/trt)
+    target_link_libraries(test_trt_plan_header PRIVATE vb_core)
+    add_test(NAME trt_plan_header COMMAND test_trt_plan_header)
+
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE vb_core)
     add_test(NAME stage2 COMMAND test_stage2)
