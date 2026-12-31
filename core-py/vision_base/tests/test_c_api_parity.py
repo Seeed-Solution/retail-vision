@@ -270,9 +270,12 @@ def _run_fixture(lib: ctypes.CDLL, path: Path) -> None:
 
 
 def _builtin_fixture_paths() -> list[Path]:
+    # text_vote_basic.json requires FrameMeta.reads (C++-internal stage2 output
+    # not exposed on vb_c_api.h) and is covered by C++ test_analyzers.cpp.
+    # text_vote_no_stage2.json remains included here to verify C ABI rejection.
     return sorted(
         p for p in FIXTURE_DIR.glob("*.json")
-        if p.name != "plugin_count.json"
+        if p.name not in ("plugin_count.json", "text_vote_basic.json")
     )
 
 
@@ -286,6 +289,15 @@ def test_api_version_and_stage2_absent(lib: ctypes.CDLL) -> None:
     pipe, err = _create(lib, {"analyzers": [{"name": "stage2", "config": {}}]})
     assert pipe is None
     assert "unknown analyzer" in err
+
+
+def test_c_api_rejects_text_vote_requiring_stage2(lib: ctypes.CDLL) -> None:
+    pipe, err = _create(
+        lib,
+        {"analyzers": [{"name": "text_vote", "config": {"source": "stage2"}}]},
+    )
+    assert pipe is None
+    assert "text_vote needs stage2" in err
 
 
 def test_slot_coverage_without_tracker(lib: ctypes.CDLL) -> None:

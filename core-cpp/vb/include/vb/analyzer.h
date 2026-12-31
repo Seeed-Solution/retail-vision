@@ -59,6 +59,9 @@ public:
     // Optional frame-level analyzer state as a JSON object string ("" = none).
     // Appended at the end to preserve existing vtable slot offsets.
     virtual std::string state_json() const { return {}; }
+    // Appended strictly after state_json() to preserve existing vtable slots.
+    virtual void set_stage2_available(bool) {}
+    virtual uint64_t text_vote_dedup_count() const { return 0; }
 };
 
 // Built-in analyzer factory ("line_cross", "zone", ...). Returns nullptr

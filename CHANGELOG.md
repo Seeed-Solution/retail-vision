@@ -22,6 +22,27 @@
   wrapper exposing `vb_pipe_api_version`, `vb_pipe_create`, `vb_pipe_destroy`,
   `vb_pipe_reconfigure`, `vb_pipe_step`, `vb_pipe_track_removed`, and
   `vb_pipe_last_result` with no extra dependencies on `libvb_algo.a`.
+- **Stage 2 recognition, `text_vote`, and multi-accelerator backends**:
+  - Added top-level and stream-level `stage2` recognition pipeline (`ctc` and
+    `slot_argmax` with `pad_char` / `prob_output`) plus built-in `text_vote`
+    analyzer (`BUILTIN_ANALYZERS` = 10 factories; stream-level `stage2` in
+    `STREAM_SPECIAL_ANALYZERS`).
+  - Added TensorRT (`backends/trt`) and CV181x (`backends/cvi`) native backends,
+    RKNN Stage 2 (`rknn_stage2`), and `decoder.grid_center_activation`
+    (`sigmoid` / `none`).
+  - Made `backend.align` validation backend-aware (`hailo` accepts `center`
+    only; `cvi` accepts `top_left` only; `cpu` / `rknn` / `trt` / `synthetic`
+    accept both `center` and `top_left`).
+  - Synchronized standalone stream startup (`out/standalone.cpp`) with async
+    `Runtime::op_add` worker replies.
+  - Corrected `letterbox_cases.json` crop fixture expectation (`0.527778`) and
+    added crop-geometry support to `test_letterbox.py` and `vb_selftest`.
+  - **C++ `vb::Analyzer` plugin consumer rebuild note**: `set_stage2_available`
+    and `text_vote_dedup_count` are appended strictly after `state_json()` in
+    `include/vb/analyzer.h` to preserve existing vtable slot offsets; external
+    C++ `vb::Analyzer` plugin consumers should recompile against the updated
+    header. `libvb_algo_c.so` (`vb_c_api.h`, ABI version 1) is binary-compatible
+    with no exported symbol or struct-layout changes.
 
 ## 0.1.0
 

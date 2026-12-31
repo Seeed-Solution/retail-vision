@@ -70,6 +70,26 @@ int main() {
     // Geom letterboxes the source frame.
     CHECK(out[0].geom.src_w == 640 && out[0].geom.src_h == 480);
     CHECK(out[0].geom.model_w == 416 && out[0].geom.model_h == 416);
+    CHECK(out[0].geom.align == Align::Center);
+
+    // M2: SyntheticBackend honors backend.align ("center" vs "top_left") on non-square frames.
+    {
+        auto b_center = create_backend("synthetic", R"({"boxes":1,"model_w":640,"model_h":640,"align":"center"})", err);
+        auto b_tl = create_backend("synthetic", R"({"boxes":1,"model_w":640,"model_h":640,"align":"top_left"})", err);
+        CHECK(b_center != nullptr && b_tl != nullptr);
+        auto c_center = b_center->create_context(0, err);
+        auto c_tl = b_tl->create_context(0, err);
+        CHECK(c_center != nullptr && c_tl != nullptr);
+        FrameBuf fn = make_frame(0, 0, 640, 360);
+        const FrameBuf* fnp[1] = {&fn};
+        DetectionResult rc[1], rtl[1];
+        CHECK(c_center->infer(fnp, 1, 0.35f, 0.45f, rc, err) == 0);
+        CHECK(c_tl->infer(fnp, 1, 0.35f, 0.45f, rtl, err) == 0);
+        CHECK(rc[0].geom.align == Align::Center);
+        CHECK_NEAR(rc[0].geom.pad_y, 140.0f, 1e-6);
+        CHECK(rtl[0].geom.align == Align::TopLeft);
+        CHECK_NEAR(rtl[0].geom.pad_y, 0.0f, 1e-6);
+    }
 
     // Unknown backend.
     CHECK(create_backend("nope", "{}", err) == nullptr);

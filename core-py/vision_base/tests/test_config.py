@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 
@@ -17,10 +18,108 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 import jsonschema
 
 from vision_base.config import BaseConfig, ConfigError, load, runtime_config
+from vision_base.runtime_client import RuntimeClient, RuntimeGone
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[3] / "contracts" / "fixtures" / "vb"
 SCHEMA_PATH = FIXTURES.parent.parent / "vb-config.schema.json"
 SCHEMA = json.loads(SCHEMA_PATH.read_text())
+
+
+def test_top_stage2_reaches_native_config_without_aliasing(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["stage2"] = {"model_path": "/models/rec.onnx", "input_hw": [32, 96],
+                     "charset": ["", "A", "B"], "backend": "cpu", "roi": None}
+    jsonschema.validate(raw, SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    cfg = load(str(path))
+    native = runtime_config(cfg, 0)
+    assert native["stage2"] == raw["stage2"]
+    native["stage2"]["charset"].append("C")
+    assert cfg.stage2["charset"] == ["", "A", "B"]
+
+
+def test_top_stage2_rejects_unknown_field_in_python_and_schema(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["stage2"] = {"model_path": "/models/rec.onnx", "input_hw": [32, 96],
+                     "charset": ["", "A"], "unexpected": 1}
+    with pytest.raises(jsonschema.ValidationError, match="additionalProperties"):
+        jsonschema.validate(raw, SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"stage2\.unexpected: unknown stage2 key"):
+        load(str(path))
+
+
+def test_native_stage2_rejects_unknown_field_at_startup(tmp_path):
+    binary = os.environ.get("VB_STAGE2_RUNTIME_BIN")
+    if not binary:
+        pytest.skip("VB_STAGE2_RUNTIME_BIN must select a native runtime build")
+    path = tmp_path / "native-config.json"
+    path.write_text(json.dumps({
+        "backend": {"name": "synthetic"},
+        "stage2": {"model_path": "/does/not/exist.onnx", "input_hw": [2, 2],
+                   "charset": ["", "A"], "unexpected": 1},
+    }))
+    client = RuntimeClient(
+        [binary, "--ipc-fd", "{fd}"], str(path),
+        on_frame=lambda *args: None, on_event=lambda *args: None,
+        on_stats=lambda *args: None, on_state=lambda *args: None,
+        on_exit=lambda *args: None,
+    )
+    try:
+        with pytest.raises(RuntimeGone):
+            client.start()
+        assert client.proc is not None and client.proc.poll() is not None
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("input_hw", [True, 96]), ("input_hw", [32, 2**64-1]),
+    ("charset", ["<blank>", "A"]), ("color", "gray"), ("backend", "auto"),
+    ("decoder", "beam"), ("pad_char", 1), ("prob_output", "true"),
+    ("fallback_cpu", 1), ("roi", [0, 0, 1, 1]), ("classes", [2**64-1]),
+    ("scale", float("nan")), ("mean", [0, float("inf"), 0]),
+    ("min_gap_s", -1), ("max_per_track", 65), ("max_crops_per_frame", 17),
+])
+def test_top_stage2_rejects_invalid_fields(tmp_path, field, value):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["stage2"] = {"model_path": "/models/rec.onnx", "input_hw": [32, 96],
+                     "charset": ["", "A"], field: value}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match="stage2"):
+        load(str(path))
+
+
+def test_top_stage2_slot_argmax_accepts_nonempty_charset0_and_prob_output(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["stage2"] = {
+        "model_path": "/models/cct_s_v2_global.onnx",
+        "input_hw": [64, 128],
+        "charset": list("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"),
+        "ctc_layout": "tc",
+        "decoder": "slot_argmax",
+        "pad_char": "_",
+        "prob_output": True,
+        "roi": None,
+    }
+    jsonschema.validate(raw, SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    cfg = load(str(path))
+    native = runtime_config(cfg, 0)
+    assert native["stage2"]["decoder"] == "slot_argmax"
+    assert native["stage2"]["pad_char"] == "_"
+    assert native["stage2"]["prob_output"] is True
+    assert native["stage2"]["charset"][0] == "0"
+
+    # pad_char absent from charset must be rejected for slot_argmax
+    raw["stage2"]["pad_char"] = "#"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"stage2\.pad_char"):
+        load(str(path))
 
 
 @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1.0])
@@ -114,44 +213,113 @@ def test_runtime_config_has_no_streams():
         runtime_config(cfg, -1)
 
 
-
-
-@pytest.mark.parametrize("name", ["stage2", "text_vote"])
-def test_unimplemented_builtin_analyzer_is_rejected_at_load(tmp_path, name):
+@pytest.mark.parametrize("name", ["stage2", "text_vote", "slot_coverage", "temporal_debounce"])
+def test_stream_analyzers_accept_builtin_and_stage2(tmp_path, name):
     raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
     raw["streams"] = [{"stream_id": "cam", "url": "synthetic://0",
                         "options": {"analyzers": [{"name": name, "config": {}}]}}]
+    jsonschema.validate(instance=raw, schema=SCHEMA)
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw))
-    with pytest.raises(ConfigError, match=(
-            rf"streams\[0\]\.options\.analyzers\[0\]\.name: analyzer "
-            rf"'{name}' is not implemented by this vb-runtime")):
+    load(str(path))
+
+
+def test_unknown_stream_analyzer_is_rejected_at_load(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["streams"] = [{"stream_id": "cam", "url": "synthetic://0",
+                        "options": {"analyzers": [{"name": "not_a_real_analyzer", "config": {}}]}}]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"streams\[0\]\.options\.analyzers\[0\]\.name: unknown analyzer"):
         load(str(path))
 
 
 def test_builtin_analyzers_match_native_create_analyzer():
-    from vision_base.config import BUILTIN_ANALYZERS
+    from vision_base.config import BUILTIN_ANALYZERS, STREAM_SPECIAL_ANALYZERS
     src = (FIXTURES.parents[2] / "core-cpp/vb/src/analyzers/plugin_loader.cpp")
     import re
     body = src.read_text().split("create_analyzer(", 1)[1].split("\n}", 1)[0]
     native = set(re.findall(r'name == "([a-z_]+)"', body))
     assert native == set(BUILTIN_ANALYZERS)
+    assert "stage2" not in BUILTIN_ANALYZERS
+    assert "stage2" in STREAM_SPECIAL_ANALYZERS
 
 
 @pytest.mark.parametrize("section,key,value,expected", [
-    ("backend", "align", "top_left", "'top_left' is not supported by this vb-runtime (only 'center')"),
     ("backend", "nms_threshold", 0.5, "0.5 is not supported by this vb-runtime (only 0.45)"),
     ("native", "jpeg_quality", 90, "90 is not supported by this vb-runtime (only 85)"),
+    ("backend", "align", None, "must be 'center' or 'top_left'"),
+    ("backend", "nms_threshold", None, "must be a number"),
+    ("native", "jpeg_quality", None, "must be an integer"),
+    ("native", "jpeg_quality", 85.0, "must be an integer"),
 ])
 def test_unsupported_non_default_value_is_rejected(tmp_path, section, key, value, expected):
     raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
     raw.setdefault(section, {})[key] = value
-    jsonschema.validate(instance=raw, schema=SCHEMA)   # valid vb.config/1 ...
+    if value is not None and not (key == "jpeg_quality" and isinstance(value, float)):
+        jsonschema.validate(instance=raw, schema=SCHEMA)   # valid vb.config/1 ...
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw))
     with pytest.raises(ConfigError) as ei:              # ... but not runnable here
         load(str(path))
     assert str(ei.value) == f"{section}.{key}: {expected}"
+
+
+def test_unknown_decoder_key_class_groups_rejected(tmp_path):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["backend"]["decoder"] = {
+        "type": "yolox",
+        "num_classes": 80,
+        "strides": [8, 16, 32],
+        "grid_center_activation": "none",
+        "class_groups": [[2, 5, 7]],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError, match=r"backend\.decoder\.class_groups: unknown decoder key"):
+        load(str(path))
+
+
+@pytest.mark.parametrize("backend_name,align,expected", [
+    ("hailo", "top_left", "'top_left' is not supported by backend 'hailo' (only 'center')"),
+    ("cvi", "center", "'center' is not supported by backend 'cvi' (only 'top_left')"),
+    ("cvi", None, "'center' is not supported by backend 'cvi' (only 'top_left')"),
+])
+def test_backend_align_rejects_unsupported_combinations(tmp_path, backend_name, align, expected):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["backend"]["name"] = backend_name
+    if align is None:
+        raw["backend"].pop("align", None)
+    else:
+        raw["backend"]["align"] = align
+    jsonschema.validate(instance=raw, schema=SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(ConfigError) as ei:
+        load(str(path))
+    assert str(ei.value) == f"backend.align: {expected}"
+
+
+@pytest.mark.parametrize("backend_name,align", [
+    ("hailo", "center"),
+    ("cvi", "top_left"),
+    ("rknn", "center"),
+    ("rknn", "top_left"),
+    ("trt", "center"),
+    ("trt", "top_left"),
+    ("cpu", "center"),
+    ("cpu", "top_left"),
+    ("synthetic", "center"),
+    ("synthetic", "top_left"),
+])
+def test_backend_align_accepts_supported_combinations(tmp_path, backend_name, align):
+    raw = json.loads((FIXTURES / "config_valid/full.json").read_text())
+    raw["backend"]["name"] = backend_name
+    raw["backend"]["align"] = align
+    jsonschema.validate(instance=raw, schema=SCHEMA)
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    load(str(path))
 
 
 @pytest.mark.parametrize("section,key,value", [
@@ -164,6 +332,7 @@ def test_supported_default_value_is_accepted(tmp_path, section, key, value):
     path.write_text(json.dumps(raw))
     load(str(path))
 
+
 def test_runtime_config_uses_custom_open_timeout(tmp_path):
     raw = json.loads((FIXTURES / "config_valid" / "full.json").read_text())
     raw["runtime"]["open_timeout_s"] = 12.0
@@ -173,6 +342,7 @@ def test_runtime_config_uses_custom_open_timeout(tmp_path):
     rt = runtime_config(cfg, 0)
     assert rt["open_timeout_s"] == 12.0
     assert "streams" not in rt
+
 
 def test_decoder_config_validation():
     """M1.15b: exact spec error strings for classify/ctc."""
