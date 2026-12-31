@@ -615,16 +615,47 @@ def _parse_tensorrt(path: pathlib.Path) -> list[RawFrame]:
     return frames
 
 
+def _check_manifest_pts_source(obj: dict[str, Any], ctx: str) -> None:
+    if "preprocess" in obj:
+        prep = obj["preprocess"]
+        if not isinstance(prep, dict):
+            raise ImportValidationError(f"{ctx}.preprocess must be an object")
+        if "pts_source" in prep and prep["pts_source"] != "media_pts":
+            raise ImportValidationError(f"{ctx}.preprocess.pts_source must be 'media_pts', got {prep['pts_source']!r}")
+
+
 def _load_manifest(path: pathlib.Path, target_sid: str, target_ep: int) -> list[ManifestEntry]:
     text = _read_text(path, "--frame-manifest")
     entries: list[ManifestEntry] = []
-    sid_flags: set[bool] = set(); ep_flags: set[bool] = set()
+    sid_flags: set[bool] = set(); ep_flags: set[bool] = set(); seen_eof = False
     for ln, raw in enumerate(text.splitlines(), 1):
         if not raw.strip():
             continue
+        if seen_eof:
+            raise ImportValidationError(f"{path}:{ln}: unexpected record after vb.offline-eof/1")
         obj = _loads_decimal(raw.strip(), f"{path}:{ln}")
-        if not isinstance(obj, dict) or any(k not in obj for k in ("presentation_index", "media_pts_ns", "src_w", "src_h")):
+        if not isinstance(obj, dict):
             raise ImportValidationError(f"{path}:{ln}: invalid manifest row")
+        schema = obj.get("schema")
+        if schema == "vb.offline-eof/1":
+            seen_eof = True
+            if obj.get("eof_reason") != "eof":
+                raise ImportValidationError(f"{path}:{ln}: manifest EOF eof_reason must be 'eof', got {obj.get('eof_reason')!r}")
+            if obj.get("frame_completeness") not in ("decoded_complete", "manifest_verified"):
+                raise ImportValidationError(f"{path}:{ln}: manifest EOF frame_completeness not strict: {obj.get('frame_completeness')!r}")
+            if not isinstance(obj.get("stream_id"), str) or obj["stream_id"] != target_sid:
+                raise ImportValidationError(f"{path}:{ln}: manifest EOF stream_id {obj.get('stream_id')!r} != {target_sid!r}")
+            if _parse_int(obj.get("stream_epoch"), f"manifest[{ln}].stream_epoch", min_val=0) != target_ep:
+                raise ImportValidationError(f"{path}:{ln}: manifest EOF stream_epoch != {target_ep}")
+            if _parse_int(obj.get("total_frames"), f"manifest[{ln}].total_frames", min_val=1) != len(entries):
+                raise ImportValidationError(f"{path}:{ln}: manifest EOF total_frames != {len(entries)}")
+            _check_manifest_pts_source(obj, f"{path}:{ln}")
+            continue
+        if "schema" in obj and schema != "vb.offline-frame/1":
+            raise ImportValidationError(f"{path}:{ln}: unsupported manifest schema {schema!r}")
+        if any(k not in obj for k in ("presentation_index", "media_pts_ns", "src_w", "src_h")):
+            raise ImportValidationError(f"{path}:{ln}: invalid manifest row")
+        _check_manifest_pts_source(obj, f"{path}:{ln}")
         rsid, rep = obj.get("stream_id"), obj.get("stream_epoch")
         sid_flags.add(rsid is not None); ep_flags.add(rep is not None)
         if rsid is not None and (not isinstance(rsid, str) or rsid != target_sid):
