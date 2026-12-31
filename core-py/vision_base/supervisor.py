@@ -810,10 +810,11 @@ class Supervisor:
             will=Will(f"{self.topic_root}/status", self._offline_payload(),
                       qos=1, retain=True))
         self._control.connect(timeout_s=10.0)
-        self._control.subscribe(f"{self.topic_root}/cmd/control", 1,
-                                self._on_control_message)
-        threading.Thread(target=self._cmd_loop, name="vb-cmd",
-                         daemon=True).start()
+        if bool(mqtt.get("control_enabled", True)):
+            self._control.subscribe(f"{self.topic_root}/cmd/control", 1,
+                                    self._on_control_message)
+            threading.Thread(target=self._cmd_loop, name="vb-cmd",
+                             daemon=True).start()
         self._watchdog.start()
         self._status_thread.start()
 

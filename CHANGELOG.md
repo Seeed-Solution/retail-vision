@@ -16,6 +16,10 @@
   success before ROI handshake, and wakes in-flight sources on stop/remove.
 - Added `tools/check_zero_skip.py` (exact-line exemptions, case-insensitive
   whole-word skip scanner) and wired it into CI.
+- Added `mqtt.control_enabled` (boolean, default `true`) in `vb.config/1`:
+  when `false`, the supervisor keeps the control session, LWT, and `status`
+  publishing, but never subscribes to `cmd/control` (including across
+  reconnects) and never runs `_cmd_loop`.
 
 ### retail_core 0.2.1
 

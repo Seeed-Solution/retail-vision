@@ -44,7 +44,8 @@ DEFAULTS: dict = {
                 "class_aware": True, "anchor": "center"},
     "analyzers": {"plugins": []},
     "mqtt": {"port": 1883, "username": "", "password": "", "tls": False,
-             "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30, "status_interval_s": 10},
+             "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30,
+             "status_interval_s": 10, "control_enabled": True},
     # §6.8: /healthz is unauthenticated, so it must not be reachable from the
     # network by default — an explicit host is required to expose it
     # (review item 20; the port number itself is unchanged).
@@ -513,6 +514,8 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
 
     _check_num(mqtt["keepalive_s"], "mqtt.keepalive_s", lo=1.0)
     _check_num(mqtt["status_interval_s"], "mqtt.status_interval_s", lo=0.1)
+    if not isinstance(mqtt["control_enabled"], bool):
+        _err("mqtt.control_enabled", "must be a boolean")
     if not partial:
         _require(data, "app", "app")
     app = _merge(DEFAULTS["app"], data.get("app", {}))

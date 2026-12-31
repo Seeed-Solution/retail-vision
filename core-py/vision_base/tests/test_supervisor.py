@@ -57,7 +57,8 @@ def free_port():
 
 def make_config(tmp_path, broker, *, n_streams=5, per_worker=2,
                 backoff=5.0, device="vb-test-01", workers="auto",
-                app_module="vision_base.hooks:EchoApp", plugins=None):
+                app_module="vision_base.hooks:EchoApp", plugins=None,
+                control_enabled=None, app_options=None):
     streams = [{"stream_id": f"cam-{i}", "url": f"fake://{i}"}
                for i in range(n_streams)]
     cfg = {
@@ -76,6 +77,10 @@ def make_config(tmp_path, broker, *, n_streams=5, per_worker=2,
         "app": {"module": app_module},
         "streams": streams,
     }
+    if control_enabled is not None:
+        cfg["mqtt"]["control_enabled"] = control_enabled
+    if app_options is not None:
+        cfg["app"]["options"] = dict(app_options)
     if plugins is not None:
         cfg["analyzers"] = {"plugins": list(plugins)}
     path = tmp_path / "config.json"
@@ -985,3 +990,57 @@ def test_control_queue_is_bounded(tmp_path, broker):
         raw = sup._cmd_q.pop(0)
         sup._cmd_q_bytes -= len(raw)
     assert sup._cmd_q_bytes == (CMD_QUEUE_MAX_MESSAGES - 1) * len(payload)
+
+
+def test_mqtt_control_disabled_no_subscribe_and_reconnect_safe(tmp_path, broker):
+    """B3: mqtt.control_enabled=false keeps control connection, LWT and status
+    publishing, but never subscribes to cmd/control (including across
+    reconnects) and never processes remote write commands."""
+    device = "vb-ctl-off"
+    root = f"site/vision/{device}"
+    cfg = make_config(tmp_path, broker, n_streams=1, per_worker=0, backoff=0.5,
+                      device=device, control_enabled=False)
+    sup = Supervisor(cfg, runtime_argv=FAKE_ARGV)
+    try:
+        sup.start()
+        port = sup.health_port
+        wait_for(lambda: (
+            get_healthz(port)[1]["mqtt"]["control_connected"]
+            and get_healthz(port)[1]["shards"][0]["alive"]
+            and any(m["topic"] == f"{root}/status" and m["retain"]
+                    for m in list(broker.published))
+        ), timeout_s=20, what="control connected, shard alive, status retained")
+
+        # LWT is still configured on the -ctl session
+        ctl_connects = [c for c in broker.connects
+                        if c["client_id"] == f"{device}-ctl"]
+        assert ctl_connects
+        assert ctl_connects[0]["will"] is not None
+        assert ctl_connects[0]["will"]["topic"] == f"{root}/status"
+        assert ctl_connects[0]["will_retain"] is True
+        assert json.loads(ctl_connects[0]["will"]["payload"])["online"] is False
+
+        # Never subscribed to cmd/control
+        assert f"{root}/cmd/control" not in broker.subscribes
+        assert sup._control._subs == []
+
+        # Commands pushed to cmd/control produce zero ack and zero stream change
+        send_command(broker, root, device, "r-blocked", "add_stream",
+                     {"stream_id": "cam-99", "url": "fake://99"})
+        time.sleep(0.5)
+        assert not any(m["topic"] == f"{root}/cmd/ack"
+                       for m in list(broker.published))
+        assert [s["stream_id"] for h in sup.shards for s in h.streams] == ["cam-0"]
+
+        # Drop all connections and wait for -ctl to reconnect: still no subscribe
+        before_ctl = len(ctl_connects)
+        broker.kill_all()
+        wait_for(lambda: (
+            sum(1 for c in list(broker.connects)
+                if c["client_id"] == f"{device}-ctl") > before_ctl
+            and sup._control.connected
+        ), timeout_s=20, what="-ctl reconnect")
+        assert f"{root}/cmd/control" not in broker.subscribes
+        assert sup._control._subs == []
+    finally:
+        sup.stop()
