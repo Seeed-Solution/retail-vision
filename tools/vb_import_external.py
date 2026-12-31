@@ -179,6 +179,16 @@ def _parse_finite_decimal(val: Any, name: str) -> Decimal:
     raise ImportValidationError(f"{name} must be a finite number, got {val!r}")
 
 
+def _dec_to_float(dec: Decimal, name: str, *, positive: bool = False) -> float:
+    try:
+        fval = float(dec)
+    except OverflowError as exc:
+        raise ImportValidationError(f"{name} overflows float64: {dec!r}") from exc
+    if not math.isfinite(fval) or (positive and fval <= 0.0):
+        raise ImportValidationError(f"{name} invalid float64: {dec!r}")
+    return fval
+
+
 def _parse_float(val: Any, name: str, *, score: bool = False, positive: bool = False, non_negative: bool = False) -> float:
     dec = _parse_finite_decimal(val, name)
     if score and (dec < 0 or dec > 1):
@@ -187,13 +197,7 @@ def _parse_float(val: Any, name: str, *, score: bool = False, positive: bool = F
         raise ImportValidationError(f"{name} must be > 0, got {dec}")
     if non_negative and dec < 0:
         raise ImportValidationError(f"{name} must be >= 0, got {dec}")
-    try:
-        fval = float(dec)
-    except OverflowError as exc:
-        raise ImportValidationError(f"{name} overflows float64: {val!r}") from exc
-    if not math.isfinite(fval) or (positive and fval <= 0.0):
-        raise ImportValidationError(f"{name} invalid float64: {val!r}")
-    return fval
+    return _dec_to_float(dec, name, positive=positive)
 
 
 def _decimal_to_rounded_int(dec: Decimal, shift: int, name: str) -> int:
@@ -325,12 +329,11 @@ def _resolve_geom(
     pad_y = _merge_opt("pad-y", c_py, m_py, is_float=True)
 
     explicit = [scale is not None, pad_x is not None, pad_y is not None]
-    if all(explicit) and model_h is not None and model_w is not None and align is not None:
-        assert scale is not None and pad_x is not None and pad_y is not None
+    if model_h is not None and model_w is not None and align is not None:
         cs, cpx, cpy = _letterbox_params(src_w, src_h, model_w, model_h, align)
-        if not (math.isclose(scale, cs, rel_tol=1e-9, abs_tol=0.0)
-                and math.isclose(pad_x, cpx, rel_tol=1e-9, abs_tol=1e-9)
-                and math.isclose(pad_y, cpy, rel_tol=1e-9, abs_tol=1e-9)):
+        if ((scale is not None and not math.isclose(scale, cs, rel_tol=1e-9, abs_tol=0.0))
+                or (pad_x is not None and not math.isclose(pad_x, cpx, rel_tol=1e-9, abs_tol=1e-9))
+                or (pad_y is not None and not math.isclose(pad_y, cpy, rel_tol=1e-9, abs_tol=1e-9))):
             raise ImportValidationError("contradictory dual geometry: explicit scale/pad disagrees with model_hw + align")
     if coord_space != "model_canvas_px":
         return None
@@ -365,6 +368,14 @@ def _parse_kpts(raw: Any, ctx: str, *, allow_ult_dict: bool = False) -> list[tup
     return [(_parse_float(pt[0], f"{ctx}.kpt[{k}][0]"), _parse_float(pt[1], f"{ctx}.kpt[{k}][1]"), _parse_float(pt[2], f"{ctx}.kpt[{k}][2]")) for k, pt in enumerate(raw)]
 
 
+def _parse_xyxy_vals(vals: tuple[Any, ...], labels: tuple[str, ...], ctx: str) -> tuple[float, float, float, float]:
+    decs = [_parse_finite_decimal(v, lbl) for v, lbl in zip(vals, labels)]
+    if decs[2] < decs[0] or decs[3] < decs[1]:
+        raise ImportValidationError(f"{ctx} has inverted coordinates: [{decs[0]}, {decs[1]}, {decs[2]}, {decs[3]}]")
+    f = [_dec_to_float(d, lbl) for d, lbl in zip(decs, labels)]
+    return f[0], f[1], f[2], f[3]
+
+
 def _parse_box(raw: Any, ctx: str, bbox_format: str = "xyxy") -> tuple[float, float, float, float]:
     if not isinstance(raw, list) or len(raw) != 4:
         raise ImportValidationError(f"{ctx} must be a 4-element list")
@@ -373,10 +384,7 @@ def _parse_box(raw: Any, ctx: str, bbox_format: str = "xyxy") -> tuple[float, fl
         v2 = _parse_float(raw[2], f"{ctx}[2]", non_negative=True)
         v3 = _parse_float(raw[3], f"{ctx}[3]", non_negative=True)
         return v0, v1, v0 + v2, v1 + v3
-    v0, v1, v2, v3 = (_parse_float(raw[i], f"{ctx}[{i}]") for i in range(4))
-    if v2 < v0 or v3 < v1:
-        raise ImportValidationError(f"{ctx} has inverted coordinates: [{v0}, {v1}, {v2}, {v3}]")
-    return v0, v1, v2, v3
+    return _parse_xyxy_vals(tuple(raw), tuple(f"{ctx}[{i}]" for i in range(4)), ctx)
 
 
 def _parse_class_fields(obj: dict[str, Any], id_key: str, name_keys: tuple[str, ...], ctx: str) -> tuple[int | None, str | None]:
@@ -513,11 +521,9 @@ def _parse_ult_objects(objs: Any, ctx: str) -> list[RawDetection]:
         box = obj["box"]
         if any(k not in box for k in ("x1", "y1", "x2", "y2")):
             raise ImportValidationError(f"{dctx}.box missing x1/y1/x2/y2")
-        x1, y1, x2, y2 = (_parse_float(box[k], f"{dctx}.box.{k}") for k in ("x1", "y1", "x2", "y2"))
-        if x2 < x1 or y2 < y1:
-            raise ImportValidationError(f"{dctx}.box inverted: [{x1}, {y1}, {x2}, {y2}]")
+        xyxy = _parse_xyxy_vals(tuple(box[k] for k in ("x1", "y1", "x2", "y2")), tuple(f"{dctx}.box.{k}" for k in ("x1", "y1", "x2", "y2")), f"{dctx}.box")
         cid, cname = _parse_class_fields(obj, "class", ("name",), dctx)
-        dets.append(RawDetection(cid, cname, _parse_float(obj["confidence"], f"{dctx}.confidence", score=True), (x1, y1, x2, y2), _parse_kpts(obj.get("keypoints"), dctx, allow_ult_dict=True)))
+        dets.append(RawDetection(cid, cname, _parse_float(obj["confidence"], f"{dctx}.confidence", score=True), xyxy, _parse_kpts(obj.get("keypoints"), dctx, allow_ult_dict=True)))
     return dets
 
 

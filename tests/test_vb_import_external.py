@@ -71,45 +71,31 @@ def test_four_frozen_formats_with_manifest_and_class_map(tmp_path: pathlib.Path)
         assert recs[0]["detections"][0]["box"] == [0.1, 0.1, 0.3, 0.5]
 
     # Cross-format mismatch immediately returns 2
-    assert _run_imp("--format", "ultralytics", "--in", str(ds_in), "--out", str(tmp_path / "x.jsonl"),
-                    "--src-w", "1000", "--src-h", "500").returncode == 2
+    assert _run_imp("--format", "ultralytics", "--in", str(ds_in), "--out", str(tmp_path / "x.jsonl"), "--src-w", "1000", "--src-h", "500").returncode == 2
 
 
 def test_ultralytics_in_dir_numeric_sort_and_all_empty_manifest(tmp_path: pathlib.Path):
-    in_dir = tmp_path / "ult_dir"
-    in_dir.mkdir()
+    in_dir = tmp_path / "ult_dir"; in_dir.mkdir()
     (in_dir / "10.json").write_text("[]", encoding="utf-8")
-    (in_dir / "0.json").write_text(json.dumps([
-        {"class": 0, "confidence": 0.8, "box": {"x1": 0, "y1": 0, "x2": 100, "y2": 100}}
-    ]), encoding="utf-8")
+    (in_dir / "0.json").write_text(json.dumps([{"class": 0, "confidence": 0.8, "box": {"x1": 0, "y1": 0, "x2": 100, "y2": 100}}]), encoding="utf-8")
     (in_dir / "2.json").write_text("[]", encoding="utf-8")
-
     out_sparse = tmp_path / "sparse.jsonl"
-    res = _run_imp("--format", "ultralytics", "--in-dir", str(in_dir), "--out", str(out_sparse),
-                   "--src-w", "1000", "--src-h", "1000", "--synthesize-pts-from-fps", "25")
+    res = _run_imp("--format", "ultralytics", "--in-dir", str(in_dir), "--out", str(out_sparse), "--src-w", "1000", "--src-h", "1000", "--synthesize-pts-from-fps", "25")
     assert res.returncode == 0, res.stderr
     recs = [json.loads(ln) for ln in out_sparse.read_text(encoding="utf-8").splitlines()]
-    assert [r["presentation_index"] for r in recs[:-1]] == [0, 2, 10]
-    assert [r["media_pts_ns"] for r in recs[:-1]] == [0, 80_000_000, 400_000_000]
-    assert recs[-1]["frame_completeness"] == "unverified_sparse"
-    assert recs[-1]["preprocess"]["pts_source"] == "synthesized_cfr"
+    assert [r["presentation_index"] for r in recs[:-1]] == [0, 2, 10] and [r["media_pts_ns"] for r in recs[:-1]] == [0, 80_000_000, 400_000_000]
+    assert recs[-1]["frame_completeness"] == "unverified_sparse" and recs[-1]["preprocess"]["pts_source"] == "synthesized_cfr"
 
-    # All-empty JSON array with manifest requires --omit-empty-frames
     manifest = _write_jsonl(tmp_path / "m.jsonl", [
         {"presentation_index": 0, "media_pts_ns": 0, "src_w": 640, "src_h": 480},
         {"presentation_index": 1, "media_pts_ns": 40_000_000, "src_w": 640, "src_h": 480},
     ])
-    empty_in = tmp_path / "empty.json"
-    empty_in.write_text("[]", encoding="utf-8")
+    empty_in = tmp_path / "empty.json"; empty_in.write_text("[]", encoding="utf-8")
     out_empty = tmp_path / "empty_out.jsonl"
-    assert _run_imp("--format", "ultralytics", "--in", str(empty_in), "--out", str(out_empty),
-                    "--frame-manifest", str(manifest)).returncode == 2
-    assert not out_empty.exists()
-    assert _run_imp("--format", "ultralytics", "--in", str(empty_in), "--out", str(out_empty),
-                    "--frame-manifest", str(manifest), "--omit-empty-frames").returncode == 0
+    assert _run_imp("--format", "ultralytics", "--in", str(empty_in), "--out", str(out_empty), "--frame-manifest", str(manifest)).returncode == 2 and not out_empty.exists()
+    assert _run_imp("--format", "ultralytics", "--in", str(empty_in), "--out", str(out_empty), "--frame-manifest", str(manifest), "--omit-empty-frames").returncode == 0
     er = [json.loads(ln) for ln in out_empty.read_text(encoding="utf-8").splitlines()]
-    assert er[-1]["frame_completeness"] == "manifest_verified"
-    assert er[-1]["empty_frames_filled"] == 2
+    assert er[-1]["frame_completeness"] == "manifest_verified" and er[-1]["empty_frames_filled"] == 2
 
 
 def test_missing_middle_frame_manifest_conflicts_and_no_source_declared_complete(tmp_path: pathlib.Path):
@@ -240,22 +226,16 @@ def test_model_canvas_px_nonsquare_hw_keypoints_and_cli_meta_conflicts(tmp_path:
                         "--meta", str(meta_full), "--src-w", "1280", "--src-h", "720", *cli_flags).returncode == 2
 
     # Missing geometry, contradictory dual geometry, scale <= 0, internal meta model_hw vs model_w/h conflict
-    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m1.jsonl"),
-                    "--src-w", "1280", "--src-h", "720", "--coord-space", "model_canvas_px", "--model-hw", "384,640").returncode == 2
-    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m2.jsonl"),
-                    "--src-w", "1280", "--src-h", "720", "--coord-space", "model_canvas_px",
-                    "--model-hw", "384,640", "--align", "center", "--scale", "0.5", "--pad-x", "0", "--pad-y", "99").returncode == 2
-    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m3.jsonl"),
-                    "--src-w", "1280", "--src-h", "720", "--coord-space", "model_canvas_px",
-                    "--scale", "0", "--pad-x", "0", "--pad-y", "0").returncode == 2
+    for flags in (
+        ["--coord-space", "model_canvas_px", "--model-hw", "384,640"],
+        ["--coord-space", "model_canvas_px", "--model-hw", "384,640", "--align", "center", "--scale", "0.5", "--pad-x", "0", "--pad-y", "99"],
+        ["--coord-space", "model_canvas_px", "--scale", "0", "--pad-x", "0", "--pad-y", "0"],
+    ):
+        assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m.jsonl"), "--src-w", "1280", "--src-h", "720", *flags).returncode == 2
     bad_meta = tmp_path / "bad_meta.json"
     bad_meta.write_text(json.dumps({"model_hw": [384, 640], "model_h": 640, "model_w": 384, "coord_space": "model_canvas_px", "align": "center"}), encoding="utf-8")
-    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m4.jsonl"),
-                    "--meta", str(bad_meta), "--src-w", "1280", "--src-h", "720").returncode == 2
-
-    # --help explicitly documents [H, W]
-    h = _run_imp("--help")
-    assert h.returncode == 0 and "[H, W]" in h.stdout
+    assert _run_imp("--format", "tensorrt", "--in", str(trt_in), "--out", str(tmp_path / "m4.jsonl"), "--meta", str(bad_meta), "--src-w", "1280", "--src-h", "720").returncode == 2
+    assert (h := _run_imp("--help")).returncode == 0 and "[H, W]" in h.stdout
 
 
 @pytest.mark.parametrize("fmt,base_rec", [
@@ -317,78 +297,44 @@ def test_m2_m3_meta_class_map_bbox_format_wrapped_external_and_source_meta(tmp_p
 
 def test_m4_m5_m6_n1_n2_n3_bounds_atomic_write_and_strict_parsing(tmp_path: pathlib.Path):
     u_in = _write_jsonl(tmp_path / "u.jsonl", [{"frame_index": 0, "objects": []}])
-    # M4: FPS bounds fast reject (1e309, 1e-400, 1e100000000, 1e-100000000) & valid 29.97
+    # M4: FPS bounds fast reject & valid 29.97
     for bad_fps in ("1e309", "1e-400", "1e100000000", "1e-100000000"):
-        assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "f.jsonl"),
-                        "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", bad_fps).returncode == 2
-    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "fok.jsonl"),
-                    "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", "29.97").returncode == 0
-
+        assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "f.jsonl"), "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", bad_fps).returncode == 2
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(tmp_path / "fok.jsonl"), "--src-w", "100", "--src-h", "100", "--synthesize-pts-from-fps", "29.97").returncode == 0
     # M5: meta.scale=0 + --scale 1e-10 rejected; tiny mismatched scales 1e-10 vs 2e-10 rejected
-    m_zero = tmp_path / "mz.json"
-    m_zero.write_text(json.dumps({"coord_space": "model_canvas_px", "scale": 0, "pad_x": 0, "pad_y": 0}), encoding="utf-8")
-    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--meta", str(m_zero), "--scale", "1e-10",
-                    "--out", str(tmp_path / "s1.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
-    m_tiny = tmp_path / "mt.json"
-    m_tiny.write_text(json.dumps({"coord_space": "model_canvas_px", "scale": 1e-10, "pad_x": 0, "pad_y": 0}), encoding="utf-8")
-    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--meta", str(m_tiny), "--scale", "2e-10",
-                    "--out", str(tmp_path / "s2.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
-
+    for sc_m, sc_c in ((0, "1e-10"), (1e-10, "2e-10")):
+        mp = tmp_path / f"ms_{sc_c}.json"; mp.write_text(json.dumps({"coord_space": "model_canvas_px", "scale": sc_m, "pad_x": 0, "pad_y": 0}), encoding="utf-8")
+        assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--meta", str(mp), "--scale", sc_c, "--out", str(tmp_path / "s.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
     # M6: self-overwrite rejected + RLIMIT_FSIZE preserves existing output & leaves zero .tmp files
     orig_u = u_in.read_text(encoding="utf-8")
-    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(u_in), "--src-w", "100", "--src-h", "100").returncode == 2
-    assert u_in.read_text(encoding="utf-8") == orig_u
-
-    fsize_dir = tmp_path / "fsize"
-    fsize_dir.mkdir()
-    prev_out = fsize_dir / "out.jsonl"
-    prev_out.write_text("previous\n", encoding="utf-8")
-    probe = (
-        "import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
-        "resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64)); "
-        f"sys.path.insert(0, {str(ROOT / 'tools')!r}); import vb_import_external as m; "
-        f"raise SystemExit(m.main(['--format','ultralytics','--in',{str(u_in)!r},'--out',{str(prev_out)!r},'--src-w','100','--src-h','100']))"
-    )
-    rf = subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True)
-    assert rf.returncode == 2
-    assert prev_out.read_text(encoding="utf-8") == "previous\n"
-    assert list(fsize_dir.iterdir()) == [prev_out]
-
+    assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--out", str(u_in), "--src-w", "100", "--src-h", "100").returncode == 2 and u_in.read_text(encoding="utf-8") == orig_u
+    fsize_dir = tmp_path / "fsize"; fsize_dir.mkdir(); prev_out = fsize_dir / "out.jsonl"; prev_out.write_text("previous\n", encoding="utf-8")
+    probe = (f"import resource, signal, sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64)); "
+             f"sys.path.insert(0, {str(ROOT / 'tools')!r}); import vb_import_external as m; "
+             f"raise SystemExit(m.main(['--format','ultralytics','--in',{str(u_in)!r},'--out',{str(prev_out)!r},'--src-w','100','--src-h','100']))")
+    assert subprocess.run([sys.executable, "-c", probe], text=True, capture_output=True).returncode == 2
+    assert prev_out.read_text(encoding="utf-8") == "previous\n" and list(fsize_dir.iterdir()) == [prev_out]
     # N1: extreme numbers / invalid UTF-8 / huge model_hw -> exit 2 with no Traceback
-    big_pts = tmp_path / "big_pts.jsonl"
-    big_pts.write_text('{"schema":"vb.external-det/1","presentation_index":0,"pts_s":1e99999999999999999999,"detections":[]}\n', encoding="utf-8")
-    raw_ff = tmp_path / "raw_ff.bin"
-    raw_ff.write_bytes(b"\xff")
-    big_hw = tmp_path / "big_hw.json"
-    big_hw.write_text('{"coord_space":"model_canvas_px","align":"center","model_hw":[' + str(10**350) + ',640]}', encoding="utf-8")
-    for args in (
-        ("--format", "external", "--in", str(big_pts), "--src-w", "100", "--src-h", "100"),
-        ("--format", "ultralytics", "--in", str(raw_ff), "--src-w", "100", "--src-h", "100"),
-        ("--format", "ultralytics", "--in", str(u_in), "--meta", str(big_hw), "--src-w", "100", "--src-h", "100"),
-    ):
-        rn = _run_imp(*args, "--out", str(tmp_path / "n1.jsonl"))
+    big_pts = tmp_path / "big_pts.jsonl"; big_pts.write_text('{"schema":"vb.external-det/1","presentation_index":0,"pts_s":1e99999999999999999999,"detections":[]}\n', encoding="utf-8")
+    raw_ff = tmp_path / "raw_ff.bin"; raw_ff.write_bytes(b"\xff")
+    big_hw = tmp_path / "big_hw.json"; big_hw.write_text('{"coord_space":"model_canvas_px","align":"center","model_hw":[' + str(10**350) + ',640]}', encoding="utf-8")
+    for args in (("--format", "external", "--in", str(big_pts)), ("--format", "ultralytics", "--in", str(raw_ff)), ("--format", "ultralytics", "--in", str(u_in), "--meta", str(big_hw))):
+        rn = _run_imp(*args, "--src-w", "100", "--src-h", "100", "--out", str(tmp_path / "n1.jsonl"))
         assert rn.returncode == 2 and "Traceback" not in rn.stderr
-
     # N2: 80-class inline --class-map works identically to file mode
     big_cmap_str = json.dumps({str(i): i for i in range(80)})
-    big_cmap_file = tmp_path / "cmap80.json"
-    big_cmap_file.write_text(big_cmap_str, encoding="utf-8")
+    big_cmap_file = tmp_path / "cmap80.json"; big_cmap_file.write_text(big_cmap_str, encoding="utf-8")
     o_in, o_fi = tmp_path / "o80_in.jsonl", tmp_path / "o80_fi.jsonl"
     assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--class-map", big_cmap_str, "--out", str(o_in), "--src-w", "100", "--src-h", "100").returncode == 0
     assert _run_imp("--format", "ultralytics", "--in", str(u_in), "--class-map", str(big_cmap_file), "--out", str(o_fi), "--src-w", "100", "--src-h", "100").returncode == 0
     assert o_in.read_text(encoding="utf-8") == o_fi.read_text(encoding="utf-8")
-
     # N3: score=-1e-400 rejected, stream_epoch=true vs 1 rejected, duplicate JSON key rejected
-    neg_sc = tmp_path / "neg_sc.jsonl"
-    neg_sc.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":-1e-400,"bbox":[10,10,30,30]}]}\n', encoding="utf-8")
+    neg_sc = tmp_path / "neg_sc.jsonl"; neg_sc.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":-1e-400,"bbox":[10,10,30,30]}]}\n', encoding="utf-8")
+    bool_ep = tmp_path / "bool_ep.jsonl"; bool_ep.write_text('{"schema":"vb.external-meta/1","stream_epoch":true}\n{"schema":"vb.external-det/1","presentation_index":0,"detections":[]}\n', encoding="utf-8")
+    m_ep1 = tmp_path / "ep1.json"; m_ep1.write_text('{"stream_epoch":1}', encoding="utf-8")
+    dup_k = tmp_path / "dupk.jsonl"; dup_k.write_text('{"frame_index":3,"frame_index":0,"objects":[]}\n', encoding="utf-8")
     assert _run_imp("--format", "external", "--in", str(neg_sc), "--out", str(tmp_path / "n3a.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
-    bool_ep = tmp_path / "bool_ep.jsonl"
-    bool_ep.write_text('{"schema":"vb.external-meta/1","stream_epoch":true}\n{"schema":"vb.external-det/1","presentation_index":0,"detections":[]}\n', encoding="utf-8")
-    m_ep1 = tmp_path / "ep1.json"
-    m_ep1.write_text('{"stream_epoch":1}', encoding="utf-8")
     assert _run_imp("--format", "external", "--in", str(bool_ep), "--meta", str(m_ep1), "--out", str(tmp_path / "n3b.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
-    dup_k = tmp_path / "dupk.jsonl"
-    dup_k.write_text('{"frame_index":3,"frame_index":0,"objects":[]}\n', encoding="utf-8")
     assert _run_imp("--format", "ultralytics", "--in", str(dup_k), "--out", str(tmp_path / "n3c.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
 
 
@@ -433,4 +379,33 @@ def test_r2_null_meta_geom_across_coord_spaces_and_decimal_nonneg_wh(tmp_path: p
     e_zero = tmp_path / "e_zero.jsonl"; e_zero.write_text('{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":1,"bbox":[10,10,0,30]}]}\n', encoding="utf-8")
     oz = tmp_path / "oz.jsonl"
     assert _run_imp("--format", "external", "--in", str(e_zero), "--meta", str(m_xywh), "--out", str(oz), "--src-w", "100", "--src-h", "100").returncode == 0
+    assert json.loads(oz.read_text(encoding="utf-8").splitlines()[-1])["degenerate_boxes_dropped"] == 1
+
+
+@pytest.mark.parametrize("cs", ["source_px", "source_norm"])
+@pytest.mark.parametrize("flag,val", [("--scale", "1"), ("--pad-x", "5"), ("--pad-y", "5")])
+def test_r3_partial_explicit_geom_conflict_across_coord_spaces(tmp_path: pathlib.Path, cs: str, flag: str, val: str):
+    box = [10, 10, 30, 30] if cs == "source_px" else [0.1, 0.1, 0.3, 0.3]
+    in_p = _write_jsonl(tmp_path / "in.jsonl", [{"schema": "vb.external-det/1", "presentation_index": 0, "detections": [{"class_id": 0, "score": 1.0, "bbox": box}]}])
+    mp = tmp_path / "m.json"; mp.write_text(json.dumps({"coord_space": cs, "model_hw": [640, 640], "align": "center"}), encoding="utf-8")
+    out_p = tmp_path / "o.jsonl"; out_p.write_text("old\n", encoding="utf-8")
+    assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(out_p), "--src-w", "100", "--src-h", "100", flag, val).returncode == 2
+    assert out_p.read_text(encoding="utf-8") == "old\n"
+    if flag == "--scale":
+        assert _run_imp("--format", "external", "--in", str(in_p), "--meta", str(mp), "--out", str(tmp_path / "ok.jsonl"), "--src-w", "100", "--src-h", "100", "--scale", "6.4").returncode == 0
+
+
+@pytest.mark.parametrize("fmt,tpl", [
+    ("external", '{"schema":"vb.external-det/1","presentation_index":0,"detections":[{"class_id":0,"score":1,"bbox":[X1,Y1,X2,Y2]}]}'),
+    ("ultralytics", '{"frame_index":0,"objects":[{"class":0,"confidence":1,"box":{"x1":X1,"y1":Y1,"x2":X2,"y2":Y2}}]}'),
+    ("tensorrt", '{"frame_idx":0,"pts_ns":0,"boxes_xyxy":[[X1,Y1,X2,Y2]],"scores":[1],"class_ids":[0]}'),
+])
+def test_r3_xyxy_raw_decimal_inversion_and_equal_degenerate(tmp_path: pathlib.Path, fmt: str, tpl: str):
+    def _mk(name: str, vals: tuple[str, str, str, str]) -> pathlib.Path:
+        s = tpl.replace("X1", vals[0]).replace("Y1", vals[1]).replace("X2", vals[2]).replace("Y2", vals[3])
+        p = tmp_path / name; p.write_text(s + "\n", encoding="utf-8"); return p
+    for nm, vals in (("inv_x.jsonl", ("0", "10", "-1e-400", "30")), ("inv_y.jsonl", ("10", "0", "30", "-1e-400"))):
+        assert _run_imp("--format", fmt, "--in", str(_mk(nm, vals)), "--out", str(tmp_path / "bad.jsonl"), "--src-w", "100", "--src-h", "100").returncode == 2
+    oz = tmp_path / "deg.jsonl"
+    assert _run_imp("--format", fmt, "--in", str(_mk("eq.jsonl", ("0", "10", "0", "30"))), "--out", str(oz), "--src-w", "100", "--src-h", "100").returncode == 0
     assert json.loads(oz.read_text(encoding="utf-8").splitlines()[-1])["degenerate_boxes_dropped"] == 1
