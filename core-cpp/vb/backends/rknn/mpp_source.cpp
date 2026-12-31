@@ -597,15 +597,15 @@ bool extract_mpp_nv12_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, Offl
 class MppOfflineSource final : public GstOfflineBase {
 public:
     bool build(int in_fd, std::string& err) {
-        if (in_fd < 0) { err = "rknn offline source requires pre-opened regular fd"; return false; }
-        const char* nm[5] = {"fdsrc", "decodebin", "mppvideodec", "capsfilter", "appsink"}; GstElement* e[5] = {};
-        for (int i = 0; i < 5; ++i) if (!(e[i] = gst_element_factory_make(nm[i], nullptr))) {
+        GstElement* e[5] = {};
+        if (!(e[0] = gst_offline_make_file_src(in_fd, err))) return false;
+        const char* nm[4] = {"decodebin", "mppvideodec", "capsfilter", "appsink"};
+        for (int i = 0; i < 4; ++i) if (!(e[i + 1] = gst_element_factory_make(nm[i], nullptr))) {
             err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
         }
         if (!g_object_class_find_property(G_OBJECT_GET_CLASS(e[2]), "dma-feature")) {
             err = "mppvideodec has no dma-feature property"; for (GstElement* x : e) gst_object_unref(x); return false;
         }
-        g_object_set(e[0], "fd", in_fd, nullptr);
         g_object_set(e[2], "format", kMppFormatNv12, "dma-feature", TRUE, "fast-mode", FALSE, nullptr);
         GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "NV12", "width", GST_TYPE_INT_RANGE, 1, kMppMaxDim, "height", GST_TYPE_INT_RANGE, 1, kMppMaxDim, nullptr);
         gst_caps_set_features(caps, 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_DMABUF, nullptr));

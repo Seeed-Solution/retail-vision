@@ -19,18 +19,7 @@ struct PadState {
     int active_callbacks = 0; std::string fatal_err;
     GstElement *pipeline = nullptr, *video_target = nullptr;
     std::vector<SignalBinding> signals; std::vector<ProbeBinding> probes;
-    std::shared_ptr<void> extra;
     std::function<void()> hook_before_enter, hook_after_dynamic_register, hook_before_no_more_pads_wait;
-};
-struct PadCallbackGuard {
-    std::shared_ptr<PadState> st; bool entered = false;
-    explicit PadCallbackGuard(std::shared_ptr<PadState> s) : st(std::move(s)) {
-        if (!st) return;
-        if (st->hook_before_enter) st->hook_before_enter();
-        std::lock_guard<std::mutex> lk(st->pad_mu); if (!st->closing) { ++st->active_callbacks; entered = true; }
-    }
-    ~PadCallbackGuard() { if (!entered) return; std::lock_guard<std::mutex> lk(st->pad_mu); if (--st->active_callbacks == 0) st->cv.notify_all(); }
-    explicit operator bool() const { return entered; }
 };
 using GstSampleExtractor = std::function<bool(GstSample*, uint64_t, int64_t, OfflineFrame&, std::string&)>;
 void destroy_pad_state_closure(gpointer data, GClosure*);
@@ -38,6 +27,7 @@ void destroy_pad_state_probe(gpointer data);
 bool connect_pad_signal(const std::shared_ptr<PadState>& st, GstElement* elem, const char* sig, GCallback cb);
 bool add_pad_probe_tracked(const std::shared_ptr<PadState>& st, GstPad* pad, GstPadProbeType mask, GstPadProbeCallback cb);
 void close_pad_state(const std::shared_ptr<PadState>& st, GstElement*& pipeline, GstElement*& sink, int& in_fd);
+GstElement* gst_offline_make_file_src(int in_fd, std::string& err);
 gboolean gst_offline_autoplug_continue(GstElement*, GstPad*, GstCaps* caps, gpointer ud);
 gboolean gst_offline_autoplug_continue_demux(GstElement*, GstPad*, GstCaps* caps, gpointer ud);
 void gst_offline_pad_added(GstElement*, GstPad* pad, gpointer ud);
@@ -62,9 +52,6 @@ public:
     const char* pts_source() const override { return "media_pts"; }
 protected:
     virtual bool extract_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, OfflineFrame& out, std::string& err) = 0;
-    virtual void on_open_reset() {}
-    virtual bool check_eos(std::string&) { return true; }
-    virtual void on_closed() {}
     int in_fd_ = -1; GstElement *pipeline_ = nullptr, *sink_ = nullptr;
     std::shared_ptr<PadState> pad_state_; std::optional<OfflineFrame> first_frame_;
     uint64_t next_pidx_ = 1; int64_t prev_pts_ns_ = -1;

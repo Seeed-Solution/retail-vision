@@ -62,12 +62,12 @@ bool extract_trt_bgrx_sample(GstSample* s, uint64_t pidx, int64_t prev_pts, Offl
 class TrtOfflineSource final : public GstOfflineBase {
 public:
     bool build(int in_fd, std::string& err) {
-        if (in_fd < 0) { err = "trt offline source requires pre-opened regular fd"; return false; }
-        const char* nm[6] = {"fdsrc", "decodebin", "nvv4l2decoder", "nvvidconv", "capsfilter", "appsink"}; GstElement* e[6] = {};
-        for (int i = 0; i < 6; ++i) if (!(e[i] = gst_element_factory_make(nm[i], nullptr))) {
+        GstElement* e[6] = {};
+        if (!(e[0] = gst_offline_make_file_src(in_fd, err))) return false;
+        const char* nm[5] = {"decodebin", "nvv4l2decoder", "nvvidconv", "capsfilter", "appsink"};
+        for (int i = 0; i < 5; ++i) if (!(e[i + 1] = gst_element_factory_make(nm[i], nullptr))) {
             err = std::string("GStreamer element unavailable: ") + nm[i]; for (GstElement* x : e) if (x) gst_object_unref(x); return false;
         }
-        g_object_set(e[0], "fd", in_fd, nullptr);
         GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGRx", "width", GST_TYPE_INT_RANGE, 1, kGstMaxDim, "height", GST_TYPE_INT_RANGE, 1, kGstMaxDim, nullptr);
         g_object_set(e[4], "caps", caps, nullptr); gst_caps_unref(caps);
         g_object_set(e[5], "drop", FALSE, "max-buffers", 2u, "sync", FALSE, "emit-signals", FALSE, nullptr);

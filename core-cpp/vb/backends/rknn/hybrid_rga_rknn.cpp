@@ -88,6 +88,50 @@ bool dimensions(const rknn_tensor_attr& attr, int* width, int* height) {
     return *width > 0 && *height > 0;
 }
 
+int refill_rknn_canvas_if_needed(rknn_context ctx, rknn_tensor_mem* input_mem, bool& has_last, im_rect& last, const im_rect& drect, std::string& err) {
+    if (!has_last || (last.x == drect.x && last.y == drect.y && last.width == drect.width && last.height == drect.height)) return 0;
+    // Invalidate BEFORE mutating virt_addr so sync/RGA failure forces refill+sync even if next frame reverts (A->B(fail)->A).
+    has_last = true; last = {0, 0, -1, -1};
+    std::memset(input_mem->virt_addr, kLetterboxFill, input_mem->size);
+    const int sync_rc = rknn_mem_sync(ctx, input_mem, RKNN_MEMORY_SYNC_TO_DEVICE);
+    if (sync_rc != RKNN_SUCC) { err = "rknn_mem_sync(input refill)=" + std::to_string(sync_rc); return -2; }
+    return 0;
+}
+void dump_rknn_canvas_once(const rknn_tensor_mem* mem, int w, int h, int dst_stride, bool& done) {
+    if (done) return;
+    done = true;
+    if (const char* p = std::getenv("VB_RK_DUMP_CANVAS_RAW"); p && *p && mem->virt_addr && mem->size) {
+        if (std::FILE* rf = std::fopen(p, "wb")) {
+            std::fwrite(mem->virt_addr, 1, mem->size, rf); std::fclose(rf);
+            std::fprintf(stderr, "rknn: raw canvas %zu bytes -> %s\n", mem->size, p);
+        }
+    }
+    if (const char* p = std::getenv("VB_RK_DUMP_CANVAS"); p && *p) {
+        const auto* base = static_cast<const uint8_t*>(mem->virt_addr);
+        std::vector<uint8_t> tight(static_cast<size_t>(w) * h * 3);
+        for (int y = 0; y < h; ++y) std::memcpy(tight.data() + static_cast<size_t>(y) * w * 3, base + static_cast<size_t>(y) * dst_stride * 3, static_cast<size_t>(w) * 3);
+        if (std::FILE* f = std::fopen(p, "wb")) { std::fwrite(tight.data(), 1, tight.size(), f); std::fclose(f); }
+    }
+}
+int fetch_rknn_outputs(rknn_context ctx, const std::vector<RknnOutputDesc>& descs, std::vector<float>& flat, std::string& err) {
+    std::vector<rknn_output> outs(descs.size());
+    uint64_t offset = 0;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        outs[i].index = static_cast<uint32_t>(i);
+        outs[i].want_float = 1; outs[i].is_prealloc = 1;
+        outs[i].buf = flat.data() + offset;
+        outs[i].size = descs[i].n_elems * sizeof(float);
+        offset += descs[i].n_elems;
+    }
+    if (int rc = rknn_outputs_get(ctx, static_cast<uint32_t>(outs.size()), outs.data(), nullptr); rc != RKNN_SUCC) {
+        err = "rknn_outputs_get=" + std::to_string(rc); return -5;
+    }
+    if (int rc = rknn_outputs_release(ctx, static_cast<uint32_t>(outs.size()), outs.data()); rc != RKNN_SUCC) {
+        err = "rknn_outputs_release=" + std::to_string(rc); return -6;
+    }
+    return 0;
+}
+
 }  // namespace
 
 std::mutex& rknn_rga_mutex() { return g_rga_mutex; }
@@ -407,20 +451,7 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
     im_rect drect{dst_x, dst_y, scaled_w, scaled_h};
     im_rect prect{0, 0, 0, 0};
 
-    const bool drect_changed =
-        s.has_last_drect &&
-        (s.last_drect.x != drect.x || s.last_drect.y != drect.y ||
-         s.last_drect.width != drect.width || s.last_drect.height != drect.height);
-    if (drect_changed) {
-        std::memset(s.input_mem->virt_addr, kLetterboxFill, s.input_mem->size);
-        const int sync_rc =
-            rknn_mem_sync(s.ctx, s.input_mem, RKNN_MEMORY_SYNC_TO_DEVICE);
-        if (sync_rc != RKNN_SUCC) {
-            err = "rknn_mem_sync(input refill)=" + std::to_string(sync_rc);
-            return -2;
-        }
-        s.last_drect = drect;
-    }
+    if (int rc = refill_rknn_canvas_if_needed(s.ctx, s.input_mem, s.has_last_drect, s.last_drect, drect, err); rc != 0) return rc;
 
     const auto before_rga = Clock::now();
     IM_STATUS rga_status;
@@ -433,16 +464,12 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
     }
     const auto after_rga = Clock::now();
     if (rga_status != IM_STATUS_SUCCESS) {
-        s.has_last_drect = true;
-        s.last_drect = {0, 0, -1, -1};
+        s.has_last_drect = true; s.last_drect = {0, 0, -1, -1};
         err = std::string("rga improcess=") + std::to_string(rga_status) + " " +
               imStrError(rga_status);
         return -3;
     }
-    if (!s.has_last_drect) {
-        s.last_drect = drect;
-        s.has_last_drect = true;
-    }
+    s.last_drect = drect; s.has_last_drect = true;
 
     const int run_status = rknn_run(s.ctx, nullptr);
     const auto after_rknn = Clock::now();
@@ -451,65 +478,8 @@ int RknnHybrid::infer_nv12_fd(int src_fd, int src_w, int src_h, int y_stride,
         return -4;
     }
 
-    // Bring-up aid: VB_RK_DUMP_CANVAS=<path> writes the first frame's NPU input
-    // canvas (tightly packed RGB888) so it can be fed to rknnlite for
-    // comparison. Off by default; never enabled by the runtime itself.
-    if (!dump_done_) {
-        dump_done_ = true;
-        // Verbatim copy of the whole NPU input buffer (size_with_stride bytes):
-        // the tight repack below assumes a byte-per-row stride, which is exactly
-        // what the wrap has to be checked against.
-        const char* raw_path = std::getenv("VB_RK_DUMP_CANVAS_RAW");
-        if (raw_path && *raw_path && s.input_mem->virt_addr && s.input_mem->size) {
-            std::FILE* rf = std::fopen(raw_path, "wb");
-            if (rf) {
-                std::fwrite(s.input_mem->virt_addr, 1, s.input_mem->size, rf);
-                std::fclose(rf);
-                std::fprintf(stderr, "rknn: raw canvas %zu bytes -> %s\n",
-                             s.input_mem->size, raw_path);
-            }
-        }
-        const char* dump_path = std::getenv("VB_RK_DUMP_CANVAS");
-        if (dump_path && *dump_path) {
-            const uint8_t* base = static_cast<const uint8_t*>(s.input_mem->virt_addr);
-            std::vector<uint8_t> tight(static_cast<size_t>(width_) * height_ * 3);
-            for (int y = 0; y < height_; ++y)
-                // dst_stride is the RGA wrap stride, in pixels; the canvas is
-                // three bytes per pixel, so the row offset is stride * 3.
-                std::memcpy(tight.data() + static_cast<size_t>(y) * width_ * 3,
-                            base + static_cast<size_t>(y) * dst_stride * 3,
-                            static_cast<size_t>(width_) * 3);
-            std::FILE* f = std::fopen(dump_path, "wb");
-            if (f) {
-                std::fwrite(tight.data(), 1, tight.size(), f);
-                std::fclose(f);
-            }
-        }
-    }
-
-    std::vector<rknn_output> outs(outputs_.size());
-    uint64_t offset = 0;
-    for (size_t i = 0; i < outs.size(); ++i) {
-        outs[i].index = static_cast<uint32_t>(i);
-        outs[i].want_float = 1;
-        outs[i].is_prealloc = 1;
-        outs[i].buf = flat_.data() + offset;
-        outs[i].size = outputs_[i].n_elems * sizeof(float);
-        offset += outputs_[i].n_elems;
-    }
-    const int get_status =
-        rknn_outputs_get(s.ctx, static_cast<uint32_t>(outs.size()), outs.data(),
-                         nullptr);
-    if (get_status != RKNN_SUCC) {
-        err = "rknn_outputs_get=" + std::to_string(get_status);
-        return -5;
-    }
-    const int release_status = rknn_outputs_release(
-        s.ctx, static_cast<uint32_t>(outs.size()), outs.data());
-    if (release_status != RKNN_SUCC) {
-        err = "rknn_outputs_release=" + std::to_string(release_status);
-        return -6;
-    }
+    dump_rknn_canvas_once(s.input_mem, width_, height_, dst_stride, dump_done_);
+    if (int rc = fetch_rknn_outputs(s.ctx, outputs_, flat_, err); rc != 0) return rc;
     if (rga_ms)
         *rga_ms = std::chrono::duration<double, std::milli>(after_rga - before_rga)
                       .count();

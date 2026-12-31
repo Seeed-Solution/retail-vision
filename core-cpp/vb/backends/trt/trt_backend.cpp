@@ -81,18 +81,11 @@ std::unique_ptr<Backend>make_trt_backend(const std::string&j,std::string&e){e.cl
 bool trt_effective_preprocess(const std::string& text, EffectivePreprocess& out, std::string& err) {
     try {
         TrtParsedCfg pc;
-        const Json j = text.empty() ? Json::object() : json_parse(text);
-        if (!parse_trt_config(j, pc, err, true)) return false;
-        out = EffectivePreprocess{};
-        out.color_order = (pc.in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
+        if (!parse_trt_config(text.empty() ? Json::object() : json_parse(text), pc, err, true)) return false;
+        out = {}; out.color_order = (pc.in.color_order == ColorOrder::RGB) ? "rgb" : "bgr";
         out.divide = static_cast<double>(pc.in.divide);
         out.align = (pc.in.align == Align::TopLeft) ? "top_left" : "center";
-        out.pad_value = 114;
-        out.decoder_type = pc.dec;
-        return true;
-    } catch (const std::exception& e) {
-        err = std::string("trt backend json: ") + e.what();
-        return false;
-    }
+        out.pad_value = 114; out.decoder_type = pc.dec; return true;
+    } catch (const std::exception& e) { err = std::string("trt backend json: ") + e.what(); return false; }
 }
 }

@@ -395,7 +395,7 @@ bool hailo_effective_preprocess(const std::string& backend_json,
         out.color_order = "rgb";
         out.divide_tag = "in_hef_model_unknown";
         out.align = "center";
-        out.pad_value = 0;
+        out.pad_value = 114;
         out.decoder_type = pc.dec;
         return true;
     } catch (const std::exception& e) {
