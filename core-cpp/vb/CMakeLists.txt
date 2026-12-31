@@ -67,6 +67,7 @@ add_library(vb_core STATIC
     src/rate_crop.cpp
     src/stage2.cpp
     src/backend_registry.cpp
+    src/sources/file_url.cpp
     src/sources/synthetic.cpp
     src/sources/offline_source.cpp
     src/dev_tensor.cpp
@@ -325,6 +326,10 @@ if(VB_TESTS)
     target_link_libraries(test_sources PRIVATE vb_core)
     add_test(NAME sources COMMAND test_sources
         ${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/fixtures/vb)
+
+    add_executable(test_file_url tests/test_file_url.cpp)
+    target_link_libraries(test_file_url PRIVATE vb_core)
+    add_test(NAME file_url COMMAND test_file_url)
 
     add_executable(test_decoder tests/test_decoder.cpp)
     target_link_libraries(test_decoder PRIVATE vb_core)

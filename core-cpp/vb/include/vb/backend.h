@@ -5,6 +5,7 @@
 // themselves via register_backend() (§5.2.3).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -135,15 +136,42 @@ struct StreamSpec {
 
 class FrameSource {
 public:
+    static constexpr int kReadFrame = 1;
+    static constexpr int kReadTimeout = 0;
+    static constexpr int kReadError = -1;
+    static constexpr int kReadEof = -2;
+
     virtual ~FrameSource() = default;
     virtual bool open(std::string& err) = 0;
-    virtual int read(FrameBuf& out, int timeout_ms) = 0;  // 1 frame, 0 timeout, -1 lost
+    virtual bool open_until(double deadline_mono_s, std::string& err,
+                            bool* non_retryable = nullptr) {
+        (void)deadline_mono_s;
+        if (non_retryable) *non_retryable = false;
+        if (is_shutdown()) {
+            err = "source shut down";
+            if (non_retryable) *non_retryable = true;
+            return false;
+        }
+        return open(err);
+    }
+    // Returns kReadFrame (1), kReadTimeout (0), kReadError (-1), or kReadEof (-2).
+    virtual int read(FrameBuf& out, int timeout_ms) = 0;
     virtual void close() = 0;
+    virtual void shutdown() {
+        shutdown_requested_.store(true, std::memory_order_release);
+        close();
+    }
+    bool is_shutdown() const {
+        return shutdown_requested_.load(std::memory_order_acquire);
+    }
     virtual const char* decode_path() const = 0;
     virtual bool set_crop(int x0_px, int y0_px, int w_px, int h_px) {
         (void)x0_px; (void)y0_px; (void)w_px; (void)h_px;
         return false;
     }
+
+protected:
+    std::atomic<bool> shutdown_requested_{false};
 };
 
 struct Caps {
@@ -151,6 +179,7 @@ struct Caps {
     int max_batch = 1;
     int keypoints = 0;
     bool exclusive_device = false;
+    bool file_source = false;
 };
 
 class InferenceContext {

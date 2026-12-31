@@ -294,7 +294,7 @@ int main(int argc, char** argv) {
     {
         std::string err;
         vb::StreamSpec spec;
-        spec.url = "videotestsrc num-buffers=20 ! video/x-raw,width=64,height=48";
+        spec.url = "videotestsrc is-live=true num-buffers=10 ! video/x-raw,width=64,height=48,framerate=60/1";
         auto src = vb::make_gst_source(spec, err);
         CHECK(src != nullptr);
         if (!src) {

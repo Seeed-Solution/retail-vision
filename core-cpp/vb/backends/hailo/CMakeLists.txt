@@ -70,5 +70,7 @@ if(VB_TESTS AND VB_HAILO_STUB)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../tests
         $<TARGET_PROPERTY:vb_core,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(test_hailo_backend PRIVATE
+        VB_EXPECT_FILE_SOURCE=$<IF:$<BOOL:${VB_WITH_GST}>,1,0>)
     add_test(NAME hailo_backend COMMAND test_hailo_backend)
 endif()

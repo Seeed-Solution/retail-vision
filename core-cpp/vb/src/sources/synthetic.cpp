@@ -104,6 +104,10 @@ public:
 
     bool open(std::string& err) override {
         std::unique_lock<std::mutex> lk(mu_);
+        if (is_shutdown()) {
+            err = "source shut down";
+            return false;
+        }
         // If close() arrived before the first open() ever succeeded (e.g.
         // Runtime::stop() cancelling an in-flight add), fail immediately.
         // After a prior successful open, close()+open() is a reconnect.
@@ -114,10 +118,14 @@ public:
         closed_ = false;
         if (p_.open_delay_ms > 0) {
             if (cv_.wait_for(lk, std::chrono::milliseconds(p_.open_delay_ms),
-                             [this] { return closed_; })) {
-                err = "source closed";
+                             [this] { return closed_ || is_shutdown(); })) {
+                err = is_shutdown() ? "source shut down" : "source closed";
                 return false;
             }
+        }
+        if (is_shutdown()) {
+            err = "source shut down";
+            return false;
         }
         ever_opened_ = true;
         next_tick_s_ = now_s();
@@ -129,7 +137,7 @@ public:
         uint64_t seq = 0;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (closed_) return -1;
+            if (closed_ || is_shutdown()) return -1;
             const double slice_limit_s =
                 timeout_ms > 0 ? now_s() + static_cast<double>(timeout_ms) / 1000.0 : 0.0;
 
@@ -142,7 +150,7 @@ public:
                     const bool sliced = timeout_ms > 0 && slice_limit_s < delay_target_s_;
                     const double wait_until = sliced ? slice_limit_s : delay_target_s_;
                     if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
-                                     [this] { return closed_; })) {
+                                     [this] { return closed_ || is_shutdown(); })) {
                         return -1;
                     }
                     if (sliced) {
@@ -157,14 +165,14 @@ public:
                 const bool sliced = timeout_ms > 0 && slice_limit_s < next_tick_s_;
                 const double wait_until = sliced ? slice_limit_s : next_tick_s_;
                 if (cv_.wait_for(lk, std::chrono::duration<double>(std::max(0.0, wait_until - now)),
-                                 [this] { return closed_; })) {
+                                 [this] { return closed_ || is_shutdown(); })) {
                     return -1;
                 }
                 if (sliced) {
                     return 0;  // timeout_ms elapsed before next frame tick
                 }
             }
-            if (closed_) return -1;
+            if (closed_ || is_shutdown()) return -1;
             next_tick_s_ += 1.0 / static_cast<double>(p_.fps);
             seq = seq_++;
             if (p_.fail_at_seq != 0 && seq == p_.fail_at_seq) return -1;
