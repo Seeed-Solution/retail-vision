@@ -153,6 +153,20 @@
         "key_file": { "type": "string", "default": "" },
         "keepalive_s": { "type": "number", "minimum": 1, "default": 30 },
         "topic_root": { "type": "string", "minLength": 1 },
+        "publish_topic_root": { "type": "string", "minLength": 1 },
+        "legacy_status": {
+          "type": ["object", "null"],
+          "default": null,
+          "additionalProperties": false,
+          "required": ["topic"],
+          "properties": {
+            "topic": { "type": "string", "minLength": 1 },
+            "online_payload": { "type": "string", "default": "online" },
+            "offline_payload": { "type": "string", "default": "offline" },
+            "qos": { "const": 0, "default": 0 },
+            "retain": { "type": "boolean", "default": true }
+          }
+        },
         "status_interval_s": { "type": "number", "minimum": 0, "exclusiveMinimum": 0, "default": 10 },
         "control_enabled": { "type": "boolean", "default": true }
       }

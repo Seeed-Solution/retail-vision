@@ -36,6 +36,8 @@ class StreamContext:
         self.spec = spec
         self.state: dict = {}
         self.attr_names = attr_names
+        self.backend_name: str = ""
+        self.decode_path: str = ""
         self.last_state: str | None = None
         self._runtime = runtime
         self._analyzers: dict[str, dict] = {}   # latest successful configs

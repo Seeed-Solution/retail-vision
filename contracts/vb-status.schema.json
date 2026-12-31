@@ -41,7 +41,9 @@
         "inference_ms_p95": {"type": "number"},
         "queue_delay_ms_p95": {"type": "number"},
         "dropped_frames": {"type": "integer"},
-        "hook_frames_dropped": {"type": "integer"}
+        "hook_frames_dropped": {"type": "integer"},
+        "last_frame_wall_ms": {"type": "number", "minimum": 0},
+        "infer_errors": {"type": "integer", "minimum": 0}
       }
     }
   }

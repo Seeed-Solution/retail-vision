@@ -45,7 +45,8 @@ DEFAULTS: dict = {
     "analyzers": {"plugins": []},
     "mqtt": {"port": 1883, "username": "", "password": "", "tls": False,
              "ca_file": "", "cert_file": "", "key_file": "", "keepalive_s": 30,
-             "status_interval_s": 10, "control_enabled": True},
+             "status_interval_s": 10, "control_enabled": True,
+             "legacy_status": None},
     # §6.8: /healthz is unauthenticated, so it must not be reachable from the
     # network by default — an explicit host is required to expose it
     # (review item 20; the port number itself is unchanged).
@@ -290,6 +291,51 @@ def _check_dev(data: dict, *, allow_dev: bool) -> None:
 _INPUT_COLOR_ORDERS = ("bgr", "rgb")
 
 
+def _check_mqtt_topic(value, path: str) -> str:
+    if not isinstance(value, str):
+        _err(path, "must be a string")
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        _err(path, "must not contain whitespace or control characters")
+    if "+" in value or "#" in value:
+        _err(path, "must not contain MQTT wildcards (+ or #)")
+    if "//" in value:
+        _err(path, "must not contain empty topic levels ('//')")
+    stripped = value.strip("/")
+    if not stripped:
+        _err(path, "must not be empty")
+    return stripped
+
+
+_LEGACY_STATUS_KEYS = frozenset({
+    "topic", "online_payload", "offline_payload", "qos", "retain",
+})
+
+
+def _check_legacy_status(ls, topic_root: str, pub_root: str) -> None:
+    if not isinstance(ls, dict):
+        _err("mqtt.legacy_status", "must be an object or null")
+    for k in ls:
+        if k not in _LEGACY_STATUS_KEYS:
+            _err(f"mqtt.legacy_status.{k}", "unknown legacy_status key")
+    _require(ls, "topic", "mqtt.legacy_status.topic")
+    topic = _check_mqtt_topic(ls["topic"], "mqtt.legacy_status.topic")
+    for k in ("online_payload", "offline_payload"):
+        if k in ls and not isinstance(ls[k], str):
+            _err(f"mqtt.legacy_status.{k}", "must be a string")
+    if "qos" in ls:
+        q = ls["qos"]
+        if isinstance(q, bool) or not isinstance(q, int) or q != 0:
+            _err("mqtt.legacy_status.qos", "must be 0")
+    if "retain" in ls and not isinstance(ls["retain"], bool):
+        _err("mqtt.legacy_status.retain", "must be a boolean")
+    if topic_root and topic == f"{topic_root}/status":
+        _err("mqtt.legacy_status.topic", "must not equal mqtt.topic_root/status")
+    if pub_root and (topic == f"{pub_root}/results"
+                     or topic.startswith(f"{pub_root}/results/")):
+        _err("mqtt.legacy_status.topic",
+             "must not overlap publish_topic_root/results/+")
+
+
 def _check_input(backend: dict) -> None:
     """backend.input (§6.11): only what the model actually expects.
 
@@ -499,7 +545,10 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
         _check_plugin_path(p, f"analyzers.plugins[{i}]")
 
     # mqtt
-    mqtt = _merge(DEFAULTS["mqtt"], data.get("mqtt", {}))
+    raw_mqtt = data.get("mqtt", {})
+    if not isinstance(raw_mqtt, dict):
+        _err("mqtt", "must be an object")
+    mqtt = _merge(DEFAULTS["mqtt"], raw_mqtt)
     if not partial:
         _require(data, "mqtt", "mqtt")
         _require(mqtt, "host", "mqtt.host")
@@ -516,6 +565,13 @@ def _validate(data: dict, *, partial: bool = False, allow_dev: bool = False) -> 
     _check_num(mqtt["status_interval_s"], "mqtt.status_interval_s", lo=0.1)
     if not isinstance(mqtt["control_enabled"], bool):
         _err("mqtt.control_enabled", "must be a boolean")
+    topic_root = str(mqtt.get("topic_root", "")).rstrip("/")
+    pub_root = topic_root
+    if "publish_topic_root" in raw_mqtt:
+        pub_root = _check_mqtt_topic(raw_mqtt["publish_topic_root"],
+                                     "mqtt.publish_topic_root")
+    if mqtt.get("legacy_status") is not None:
+        _check_legacy_status(mqtt["legacy_status"], topic_root, pub_root)
     if not partial:
         _require(data, "app", "app")
     app = _merge(DEFAULTS["app"], data.get("app", {}))
@@ -582,6 +638,13 @@ def load(path: str, *, partial: bool = False, allow_dev: bool = False) -> BaseCo
         data = json.load(f)
     _validate(data, partial=partial, allow_dev=allow_dev)
     merged = _merge(DEFAULTS, data)
+    if isinstance(merged["mqtt"].get("legacy_status"), dict):
+        ls = dict(merged["mqtt"]["legacy_status"])
+        ls.setdefault("online_payload", "online")
+        ls.setdefault("offline_payload", "offline")
+        ls.setdefault("qos", 0)
+        ls.setdefault("retain", True)
+        merged["mqtt"]["legacy_status"] = ls
     # streams_file (if the file exists) overrides `streams` (§6.6).
     if merged["streams_file"] and os.path.exists(merged["streams_file"]):
         with open(merged["streams_file"], "r", encoding="utf-8") as f:
