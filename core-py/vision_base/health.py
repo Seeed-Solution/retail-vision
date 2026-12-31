@@ -225,17 +225,45 @@ class HealthServer:
                                        max_connections=max_connections)
         if port == 0:
             self.port = self._srv.server_address[1]
-        self._thread = threading.Thread(target=self._srv.serve_forever,
-                                        name="vb-healthz", daemon=True)
+        self._mu = threading.Lock()
+        self._started = False
+        self._closed = False
+        self._thread: threading.Thread | None = None
 
     @property
     def actual_port(self) -> int:
         return self.port
 
     def start(self) -> None:
-        self._thread.start()
+        with self._mu:
+            if self._closed or self._started:
+                return
+            thread = threading.Thread(target=self._srv.serve_forever,
+                                      name="vb-healthz", daemon=True)
+            try:
+                thread.start()
+            except BaseException:
+                self._closed = True
+                try:
+                    self._srv.server_close()
+                except Exception:
+                    pass
+                raise
+            self._thread = thread
+            self._started = True
 
     def stop(self) -> None:
-        self._srv.shutdown()
-        self._srv.server_close()
-        self._thread.join(timeout=3.0)
+        with self._mu:
+            if self._closed:
+                return
+            self._closed = True
+            started = self._started
+            thread = self._thread
+            self._thread = None
+            try:
+                if started:
+                    self._srv.shutdown()
+                    if thread is not None and thread.ident is not None:
+                        thread.join(timeout=3.0)
+            finally:
+                self._srv.server_close()

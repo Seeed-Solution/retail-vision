@@ -888,11 +888,21 @@ class Supervisor:
         health = HealthServer(self.cfg.health.get("host", "127.0.0.1"),
                               int(self.cfg.health.get("port", 8099)),
                               self.healthz_snapshot)
-        if self._stopping():
+        with self._cleanup_mu:
+            if self._stopping():
+                health.stop()
+                aborted = True
+            else:
+                self._health = health
+                try:
+                    health.start()
+                except BaseException:
+                    self._health = None
+                    raise
+                aborted = False
+        if aborted:
             self.stop()
             return
-        self._health = health
-        self._health.start()
 
     def wait(self) -> None:
         """Block until request_stop()/stop() (used by main.py)."""
@@ -940,9 +950,10 @@ class Supervisor:
                         pass
                 self._control.close()
                 self._control = None
-            if self._health is not None:
-                self._health.stop()
-                self._health = None
+            health = self._health
+            self._health = None
+            if health is not None:
+                health.stop()
 
 
 class _ControlOps:

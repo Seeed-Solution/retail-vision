@@ -1135,3 +1135,111 @@ def test_watchdog_restart_reclaims_before_spawning_replacement(
         assert checked == [False], f"old shard still alive at respawn: {checked}"
     finally:
         sup.stop()
+
+
+def test_health_server_stop_before_start_and_thread_start_failure_no_leak_no_hang(
+        tmp_path, broker, monkeypatch):
+    """R5: closing HealthServer before start() or after thread.start() failure
+    immediately releases the bound port without gc.collect() and never hangs
+    in socketserver.shutdown()."""
+    import socket
+    import vision_base.supervisor as sup_mod
+    from vision_base.health import HealthServer
+
+    def _assert_port_immediately_rebindable(port: int) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            assert probe.connect_ex(("127.0.0.1", port)) != 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))
+
+    # Case 1: request_stop() fires after HealthServer binds but before
+    # HealthServer(...) returns to Supervisor.start().
+    cfg1 = make_config(tmp_path, broker, n_streams=0, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-r5-early-stop")
+    cfg1.health = {"host": "127.0.0.1", "port": 0}
+    sup1 = Supervisor(cfg1, runtime_argv=FAKE_ARGV)
+    bound_ports: list[int] = []
+    real_health_cls = HealthServer
+
+    def health_stop_before_return(host, port, snapshot_fn, **kwargs):
+        srv = real_health_cls(host, port, snapshot_fn, **kwargs)
+        bound_ports.append(srv.actual_port)
+        sup1.request_stop()
+        return srv
+
+    monkeypatch.setattr(sup_mod, "HealthServer", health_stop_before_return)
+    try:
+        sup1.start()
+    finally:
+        sup1.stop()
+    assert len(bound_ports) == 1 and bound_ports[0] > 0
+    assert sup1._health is None
+    assert sup1._control is None
+    _assert_port_immediately_rebindable(bound_ports[0])
+    sup1.stop()  # idempotent repeat stop
+
+    # Case 2: HealthServer thread.start() raises RuntimeError("can't start new thread").
+    monkeypatch.setattr(sup_mod, "HealthServer", real_health_cls)
+    cfg2 = make_config(tmp_path, broker, n_streams=0, per_worker=0, workers=1,
+                       backoff=0.5, device="vb-r5-thread-fail")
+    cfg2.health = {"host": "127.0.0.1", "port": 0}
+    sup2 = Supervisor(cfg2, runtime_argv=FAKE_ARGV)
+    bound_ports2: list[int] = []
+
+    def capture_health(host, port, snapshot_fn, **kwargs):
+        srv = real_health_cls(host, port, snapshot_fn, **kwargs)
+        bound_ports2.append(srv.actual_port)
+        return srv
+
+    monkeypatch.setattr(sup_mod, "HealthServer", capture_health)
+    orig_thread_start = threading.Thread.start
+    sentinel = RuntimeError("can't start new thread")
+
+    def fail_health_thread_start(self):
+        if self.name == "vb-healthz":
+            raise sentinel
+        return orig_thread_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_health_thread_start)
+
+    t_stop_elapsed = None
+    with pytest.raises(RuntimeError) as exc_info:
+        try:
+            sup2.start()
+        finally:
+            t0 = time.monotonic()
+            sup2.stop()
+            t_stop_elapsed = time.monotonic() - t0
+    assert exc_info.value is sentinel
+    assert t_stop_elapsed is not None and t_stop_elapsed < 1.0
+    assert len(bound_ports2) == 1 and bound_ports2[0] > 0
+    assert sup2._health is None
+    assert sup2._control is None
+    _assert_port_immediately_rebindable(bound_ports2[0])
+    t0 = time.monotonic()
+    sup2.stop()  # idempotent repeat stop
+    assert time.monotonic() - t0 < 1.0
+
+    # Case 3: direct HealthServer rollback preserves original RuntimeError
+    # even when server_close() itself fails, and unstarted stop() frees port.
+    srv_unstarted = real_health_cls("127.0.0.1", 0, lambda: {"status": "ok"})
+    p3 = srv_unstarted.actual_port
+    srv_unstarted.stop()
+    srv_unstarted.stop()
+    srv_unstarted.start()  # no-op after stop()
+    _assert_port_immediately_rebindable(p3)
+
+    srv_rollback = real_health_cls("127.0.0.1", 0, lambda: {"status": "ok"})
+    p4 = srv_rollback.actual_port
+    real_close = srv_rollback._srv.server_close
+
+    def close_and_raise():
+        real_close()
+        raise OSError("server_close rollback boom")
+
+    monkeypatch.setattr(srv_rollback._srv, "server_close", close_and_raise)
+    with pytest.raises(RuntimeError) as exc_info2:
+        srv_rollback.start()
+    assert exc_info2.value is sentinel
+    srv_rollback.stop()  # idempotent after rollback
+    _assert_port_immediately_rebindable(p4)
