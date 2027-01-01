@@ -28,7 +28,6 @@ testdata/
 # they are the test inputs CI runs the validator against, so they stay tracked.
 *.jsonl
 !contracts/fixtures/*.jsonl
-!contracts/fixtures/vb/*.jsonl
 
 # macOS
 .DS_Store

@@ -4,7 +4,7 @@
 // Directed line crossing with hysteresis.
 //
 // Port of the `line_cross` analyzer in core-cpp/vb/src/analyzers/line_cross.cpp
-// of https://github.com/Seeed-Solution/retail-vision, held to the same
+// of https://github.com/Seeed-Solution/vision-base, held to the same
 // contracts/fixtures/vb/analyzers/line_cross_*.json. `confirm_s` is the one
 // addition: a box that jumps across the line for a frame or two, which is what
 // an occluded person looks like, is not a crossing.
