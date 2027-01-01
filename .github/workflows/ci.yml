@@ -191,3 +191,61 @@ jobs:
       # §10.5 ① static guard: no per-frame computation in the Python layer.
       - name: Hot-path lint
         run: uv run python tools/vb_hotpath_lint.py --mode core core-py/vision_base
+
+  # The vision base is moving to Seeed-Solution/vision-base; until the copy
+  # here is deleted, it may not change. The checker, its rules and its list
+  # all come from the base commit, so a pull request cannot relax them. This
+  # file does come from the pull request: review every change to it.
+  base-freeze:
+    name: base-freeze
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fetch the frozen baseline and the base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          frozen=019f7b545776f609080cb688432221ef340f2a7a
+          # An empty ref would silently fetch the remote HEAD instead.
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad base commit '$BASE_SHA'"; exit 1; }
+          for sha in "$frozen" "$BASE_SHA"; do
+            git fetch --no-tags --depth=1 origin "$sha"
+            git cat-file -e "$sha^{commit}"
+          done
+          echo "FROZEN_SHA=$frozen" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+
+      # Only the pull request that introduces tools/base_freeze has a base
+      # commit without it. Later ones cannot remove the directory, so they
+      # never come back to the first branch.
+      - name: Check the freeze
+        env:
+          AUTHORIZE: ${{ vars.VB_FREEZE_AUTHORIZE }}
+        run: |
+          set -euo pipefail
+          present=$(git ls-tree "$BASE_SHA" tools/base_freeze)
+          if [ -z "$present" ]; then rules=HEAD; else rules=$BASE_SHA; fi
+          echo "checker and rules from $rules"
+          trusted=$RUNNER_TEMP/base_freeze
+          mkdir "$trusted"
+          for f in verify_frozen_base.py filter_repo_paths_v1.txt rv4_delete_manifest_v1.tsv; do
+            git cat-file blob "$rules:tools/base_freeze/$f" > "$trusted/$f"
+          done
+          python3 -I "$trusted/verify_frozen_base.py" --write . "$FROZEN_SHA" "$trusted/regenerated.tsv"
+          cmp "$trusted/regenerated.tsv" "$trusted/rv4_delete_manifest_v1.tsv"
+
+          if [ -z "$present" ]; then
+            python3 -I "$trusted/verify_frozen_base.py" --check . HEAD HEAD | tee "$trusted/result"
+            grep -qx "OK: state 1 -> 1, 395 listed files" "$trusted/result"
+            pip install pytest
+            python3 -m pytest tools/base_freeze/test_base_freeze.py -v --junitxml="$RUNNER_TEMP/base_freeze.xml"
+            python3 tools/check_zero_skip.py --pytest-xml "$RUNNER_TEMP/base_freeze.xml"
+          else
+            python3 -I "$trusted/verify_frozen_base.py" --check . "$BASE_SHA" HEAD \
+              ${AUTHORIZE:+--authorize "$AUTHORIZE"}
+          fi
