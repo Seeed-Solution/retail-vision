@@ -18,9 +18,10 @@ ones are browsing, which have stopped in front of something, and where they stan
 as a live Grafana dashboard with a floor-plan heatmap and the camera feed beside it.
 
 - **Vision base quickstart:** camera to MQTT events with one config file —
-  [docs/quickstart.md](docs/quickstart.md)
+  [quickstart](https://github.com/Seeed-Solution/vision-base/blob/v0.2.1/docs/quickstart.md) in
+  [vision-base](https://github.com/Seeed-Solution/vision-base)
 - **Extending the vision base:** hooks, C/C++ analyzer plugins, new models —
-  [docs/extending.md](docs/extending.md)
+  [extending](https://github.com/Seeed-Solution/vision-base/blob/v0.2.1/docs/extending.md)
 
 The part that is unusual: the tracker, the dwell state machine, the rolling zone
 metrics and the MQTT publisher are **one implementation shared across four
@@ -306,7 +307,8 @@ match `vision_base` (checked at startup); build it from the vision-base reposito
 or use a base image.
 
 The older `vision-base-vMAJOR.MINOR.PATCH` tags of this repository stay available.
-The copy of the base in this repository is frozen and will be removed.
+This repository no longer builds or maintains its own copy of the base, and
+installing `core-py/` from its main branch is not supported; use the command above.
 
 ### Installing `retail-vision` with pip
 
@@ -320,8 +322,8 @@ pip install "git+https://github.com/Seeed-Solution/retail-vision@<ref>"
 
 `<ref>` is a branch, tag or commit of this repository. To develop here, run
 `uv sync`: it installs vision-base from the commit of the same tag, pinned in
-`pyproject.toml` and `uv.lock`. Tests that put `core-py/` on `sys.path` still
-import the copy in this repository.
+`pyproject.toml` and `uv.lock`. As long as the old copy is still in `core-py/`,
+tests that put that directory on `sys.path` import it instead.
 
 ## Acknowledgements
 

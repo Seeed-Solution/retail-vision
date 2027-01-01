@@ -108,7 +108,7 @@ def test_missed_detections():
 def test_cpp_tracker(tmp_path):
     root = pathlib.Path(__file__).resolve().parents[3]
     core, program = root / "core-cpp", tmp_path / "tracker_fixture_test"
-    subprocess.run(["c++", "-std=c++17", "-Wall", f"-I{core}", f"-I{core / 'vb/third_party'}",
+    subprocess.run(["c++", "-std=c++17", "-Wall", f"-I{core}", f"-I{core / 'third_party'}",
                     root / "tools/tracker_fixture_test.cpp", core / "person_tracker.cpp",
                     "-o", program], check=True)
     line_cross = sorted((root / "contracts/fixtures/vb/analyzers").glob("line_cross_*.json"))
