@@ -273,6 +273,14 @@ class GStreamerSoftware(_GstBase):
         return frame
 
 
+# Limits for network streams read through OpenCV/FFmpeg. Slow cameras need several
+# seconds to answer, and after a short pause the running connection recovers faster
+# than a new one, which has to wait for a keyframe again.
+STREAM_OPEN_TIMEOUT_MS = 15000
+STREAM_READ_TIMEOUT_MS = 10000
+STALE_AFTER_MS = 5000
+
+
 class OpenCVFFmpeg:
     """cv2.VideoCapture source for images without GStreamer in OpenCV.
 
@@ -291,14 +299,26 @@ class OpenCVFFmpeg:
     Reconnects are handled inside the thread: a dead RTSP source makes `read()`
     return None (which the caller already treats as "retry later"), never an
     exception, so a network blip cannot turn into a container restart loop.
+
+    The thread is also the only one that releases the capture. A read on a
+    silent network stream blocks for up to `stream_read_timeout_ms`; releasing from
+    `close()` meanwhile frees memory FFmpeg is still using and crashes the
+    process. `close()` therefore only asks the thread to end.
+
+    After a long block FFmpeg first hands out the packets it had buffered, which
+    look like live video but are as old as the block. After more than
+    `stale_after_ms` without data the capture is reopened instead.
     """
 
     backend_name = "cv2_ffmpeg"
     reconnects = True
+    close_wait_s = 3.0
 
     def __init__(self, url, size=640, transport="tcp", read_timeout_ms=5000,
                  reopen_delay_ms=1000, read_failure_limit=10, native=False,
-                 loop_file=False, **_):
+                 loop_file=False, stream_open_timeout_ms=STREAM_OPEN_TIMEOUT_MS,
+                 stream_read_timeout_ms=STREAM_READ_TIMEOUT_MS,
+                 stale_after_ms=STALE_AFTER_MS, **_):
         self.url = url
         self.size = int(size)
         self.native = bool(native)  # original-resolution BGR, no letterbox
@@ -308,10 +328,13 @@ class OpenCVFFmpeg:
         self.read_timeout = max(0.05, int(read_timeout_ms) / 1000.0)
         self.reopen_delay = max(0.05, int(reopen_delay_ms) / 1000.0)
         self.read_failure_limit = max(1, int(read_failure_limit))
+        self.live = "://" in self.url and not self.url.startswith("file://")
+        self.stream_open_timeout_ms = int(stream_open_timeout_ms)
+        self.stream_read_timeout_ms = int(stream_read_timeout_ms)
+        self.stale_after = int(stale_after_ms) / 1000.0
         self._cv2 = None
-        self._cap = None
         self._thread = None
-        self._running = False
+        self._stop = threading.Event()  # one per thread: a restart cannot revive an old one
         self._cond = threading.Condition()
         self._frame = None
         self._seq = 0
@@ -326,27 +349,27 @@ class OpenCVFFmpeg:
             # to be in the environment before VideoCapture() is constructed.
             os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
                 f"rtsp_transport;{self.transport}")
-        self._running = True
-        self._thread = threading.Thread(target=self._reader,
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._reader, args=(self._stop,),
                                         name=f"cv2-reader-{id(self):x}",
                                         daemon=True)
         self._thread.start()
 
     def close(self):
-        self._running = False
+        self._stop.set()
         with self._cond:
+            self._consumed = self._seq  # nothing from before close() is returned later
             self._cond.notify_all()
         thread, self._thread = self._thread, None
         if thread is not None:
-            thread.join(timeout=3.0)
-        cap, self._cap = self._cap, None
-        if cap is not None:
-            cap.release()
+            thread.join(timeout=self.close_wait_s)
 
     # -- background reader ------------------------------------------------
     def _open(self):
         cv2 = self._cv2
-        cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+        timeouts = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.stream_open_timeout_ms,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.stream_read_timeout_ms] if self.live else []
+        cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, timeouts)
         if not cap.isOpened():
             cap.release()
             return None
@@ -356,40 +379,47 @@ class OpenCVFFmpeg:
             pass
         return cap
 
-    def _reader(self):
-        failures = 0
-        while self._running:
-            if self._cap is None:
-                self._cap = self._open()
-                if self._cap is None:
-                    time.sleep(self.reopen_delay)
-                    continue
-                failures = 0
+    def _reader(self, stop):
+        while not stop.is_set():
+            cap = self._open()
+            if cap is not None:
                 self.opened += 1
                 print(f"[video] cv2_ffmpeg opened {redact_url(self.url)}", flush=True)
-            ok, frame = self._cap.read()
+                try:
+                    reason = self._read_until_lost(cap, stop)
+                finally:
+                    cap.release()
+                if reason:
+                    print(f"[video] cv2_ffmpeg reopening: {reason}", flush=True)
+            stop.wait(self.reopen_delay)
+
+    def _read_until_lost(self, cap, stop):
+        """Publish frames until `stop` (returns None) or until the capture has to be reopened."""
+        failures, delivered = 0, False
+        while not stop.is_set():
+            started = time.monotonic()
+            ok, frame = cap.read()
+            blocked = time.monotonic() - started
+            # Before the first frame a wait is normal: the decoder needs a keyframe.
+            if self.live and delivered and blocked > self.stale_after:
+                return f"no data for {blocked:.1f} s"
             if not ok or frame is None:
                 failures += 1
                 if self.loop_file and failures == 1:
-                    self._cap.set(self._cv2.CAP_PROP_POS_FRAMES, 0)
-                    continue
-                if failures >= self.read_failure_limit:
-                    print(f"[video] cv2_ffmpeg reopening after {failures} "
-                          f"failed reads", flush=True)
-                    self._cap.release()
-                    self._cap = None
-                    time.sleep(self.reopen_delay)
+                    cap.set(self._cv2.CAP_PROP_POS_FRAMES, 0)
+                elif failures >= self.read_failure_limit:
+                    return f"{failures} failed reads"
                 continue
-            failures = 0
+            failures, delivered = 0, True
             if not self.native:
                 frame = self._letterbox(frame)
             with self._cond:
+                if stop.is_set():
+                    return None
                 self._frame = frame
                 self._seq += 1
                 self._cond.notify_all()
-        cap, self._cap = self._cap, None
-        if cap is not None:
-            cap.release()
+        return None
 
     def _letterbox(self, bgr):
         """BGR frame of any size -> owned RGB letterbox canvas of self.size."""
@@ -408,7 +438,7 @@ class OpenCVFFmpeg:
         with self._cond:
             while self._seq == self._consumed:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._running:
+                if remaining <= 0 or self._stop.is_set():
                     return None
                 self._cond.wait(remaining)
             self._consumed = self._seq
