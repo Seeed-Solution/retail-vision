@@ -106,4 +106,3 @@ core-py/retail_core/tests/test_wire_golden.py::test_wire_golden[ka0_password_onl
 core-py/retail_core/tests/test_wire_golden.py::test_wire_golden[single]
 core-py/retail_core/tests/test_wire_golden.py::test_wire_golden[username_only]
 core-py/retail_core/tests/test_wire_golden.py::test_default_client_id
-core-py/retail_core/tests/test_wire_golden.py::test_wire_golden_rejects_regen_env
