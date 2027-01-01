@@ -38,3 +38,4 @@ __all__ = [
     "build_healthz",
     "__version__",
 ]
+# temporary: proves that base-freeze blocks merging
