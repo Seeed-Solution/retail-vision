@@ -1,6 +1,18 @@
 # Changelog
 
+The vision base is developed in
+[vision-base](https://github.com/Seeed-Solution/vision-base) since 0.2.1, and its
+changes are recorded in [its changelog](https://github.com/Seeed-Solution/vision-base/blob/main/CHANGELOG.md).
+The base entries below are from before the move; the paths in them are now paths
+in that repository.
+
 ## Unreleased
+
+### Repository
+
+- CI no longer builds and tests the copy of the vision base in this repository;
+  that happens in vision-base. The copy is not maintained here any more.
+- `nlohmann/json` moved from `core-cpp/vb/third_party` to `core-cpp/third_party`.
 
 ### vision-base
 
