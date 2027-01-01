@@ -268,7 +268,10 @@ void test_streams(const std::string& dir) {
                   std::vector<std::vector<int>>(2, c.param_sets));
 
             run_path(c, path, oob, 2, true, control);
-            CHECK(sets_before_idr(c, control) == std::vector<std::vector<int>>(2));
+            // GStreamer 1.28 holds the one-time H.264 sets back until the first IDR,
+            // so only the second IDR is bare on every version.
+            const auto bare = sets_before_idr(c, control);
+            CHECK(bare.size() == 2 && bare.back().empty());
 
             run_path(c, path, inband, 0, false, repeated);
             CHECK(sets_before_idr(c, repeated) ==
