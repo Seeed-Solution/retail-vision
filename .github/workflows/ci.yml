@@ -8,6 +8,11 @@ on:
     branches: [main]
   pull_request:
 
+# The external vision base that the two external-base jobs must end up with.
+env:
+  EXTERNAL_BASE_VERSION: "0.2.1"
+  EXTERNAL_BASE_COMMIT: 856f12c51eef1337e23a2f375f95ce9f3394180c
+
 jobs:
   core-py:
     name: core-py (shared logic)
@@ -18,8 +23,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Brings in vision-base from its release tag. While the in-tree copy
+      # exists the tests still import that one, because they put core-py first
+      # on sys.path; the external-base job tests the installed package.
       - name: Install
-        run: pip install numpy pytest
+        run: pip install pytest .
 
       # The tracker fixture is the cross-implementation check: 330 frames with
       # expectations derived from the C++ authority rather than recorded from
@@ -75,8 +83,17 @@ jobs:
 
       - name: Validator rejects broken payloads
         run: |
-          if python3 contracts/validate_payload.py contracts/fixtures/invalid.jsonl; then
-            echo "::error::validator accepted payloads it should have rejected"
+          payloads=contracts/fixtures/invalid.jsonl
+          [ -f "$payloads" ] || { echo "::error::$payloads is missing"; exit 1; }
+          # A crash exits with 1 too, so the whole output must be the expected report.
+          expected="[1] persons[0].slot=3 must equal the batch index
+          [2] persons[0].state='loitering' not in ['assistance', 'dwelling', 'engaged', 'transient']
+          checked=2 invalid=2 max_persons_in_one_message=1"
+          code=0
+          output=$(python3 contracts/validate_payload.py "$payloads" 2>&1) || code=$?
+          echo "$output"
+          if [ "$code" -ne 1 ] || [ "$output" != "$expected" ]; then
+            echo "::error::exit code $code; expected exit code 1 and exactly this report: $expected"
             exit 1
           fi
 
@@ -101,6 +118,9 @@ jobs:
   vision-base:
     name: vision-base (core-cpp + vision_base + hotpath lint)
     runs-on: ubuntu-latest
+    # uv installs the external vision-base; this job tests the in-tree one.
+    env:
+      PYTHONPATH: ${{ github.workspace }}/core-py
     steps:
       - uses: actions/checkout@v4
 
@@ -132,6 +152,17 @@ jobs:
       # without returning 77. Also build no-TLS binary for negative TLS tests.
       - name: Sync Python env
         run: uv sync
+
+      - name: The in-tree vision_base is the one imported
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/.venv/bin/python" - <<'PY'
+          import os, pathlib, vision_base
+          want = pathlib.Path(os.environ["GITHUB_WORKSPACE"], "core-py/vision_base/__init__.py").resolve()
+          got = pathlib.Path(vision_base.__file__).resolve()
+          print(vision_base.__version__, got)
+          assert got == want, f"expected {want}"
+          PY
 
       - name: Native build (TLS + C ABI + CPU + GST + JPEG) + ctest
         run: |
@@ -191,6 +222,65 @@ jobs:
       # §10.5 ① static guard: no per-frame computation in the Python layer.
       - name: Hot-path lint
         run: uv run python tools/vb_hotpath_lint.py --mode core core-py/vision_base
+
+  # retail_core against the vision-base locked in uv.lock, with the in-tree copy
+  # deleted. The plugin runs inside pytest: vision_base must come from
+  # site-packages at the version and commit above, and each test in the list must
+  # pass exactly once, without skips.
+  external-base:
+    name: external-base
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Delete the in-tree base
+        run: bash tools/external_base/remove_in_tree_base.sh
+
+      # Without OpenCV, 24 tests would not be collected.
+      - name: Install from the lock file
+        run: |
+          uv sync --locked
+          uv pip install opencv-python-headless
+
+      - name: retail_core tests on the external base
+        run: |
+          env -i HOME="$HOME" PATH="$PATH" \
+            PYTHONPATH="$PWD/tools/external_base" \
+            VB_EXPECT_MODE=run \
+            VB_EXPECT_VERSION="$EXTERNAL_BASE_VERSION" \
+            VB_EXPECT_COMMIT="$EXTERNAL_BASE_COMMIT" \
+            VB_EXPECT_TESTS="$PWD/tools/external_base/retail_test_ids_v1.txt" \
+            .venv/bin/pytest -p assert_external_vision_base core-py/retail_core/tests
+
+  # The same check for pip, which follows the release tag instead of the lock
+  # file: the tag must lead to the same commit. Collecting is enough for that.
+  external-base-pip:
+    name: external-base-pip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Delete the in-tree base
+        run: bash tools/external_base/remove_in_tree_base.sh
+
+      - name: Install with pip
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install pytest opencv-python-headless .
+
+      - name: The release tag is the locked commit
+        run: |
+          env -i HOME="$HOME" PATH="$PATH" \
+            PYTHONPATH="$PWD/tools/external_base" \
+            VB_EXPECT_MODE=collect \
+            VB_EXPECT_VERSION="$EXTERNAL_BASE_VERSION" \
+            VB_EXPECT_COMMIT="$EXTERNAL_BASE_COMMIT" \
+            VB_EXPECT_TESTS="$PWD/tools/external_base/retail_test_ids_v1.txt" \
+            "$RUNNER_TEMP/venv/bin/pytest" --collect-only -q -p assert_external_vision_base core-py/retail_core/tests
 
   # The vision base is moving to Seeed-Solution/vision-base; until the copy
   # here is deleted, it may not change. The checker, its rules and its list

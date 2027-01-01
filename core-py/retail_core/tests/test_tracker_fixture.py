@@ -31,6 +31,10 @@ from retail_core import (ASSISTANCE, ENGAGED, STATE_NAMES, TRANSIENT,  # noqa: E
 
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "tracker_sequence.json"
 GAPS = pathlib.Path(__file__).parent / "fixtures" / "tracker_gaps.json"
+# Named one by one: a glob alone would silently test less when a file is missing.
+LINE_CROSS = {f"line_cross_{name}.json" for name in (
+    "b4_coasting", "backward", "basic", "endpoint_bypass", "low_fps",
+    "min_frames", "min_travel", "on_line_jitter", "reborn", "reverse")}
 
 
 def run_sequence(frames, fps=15.0):
@@ -107,7 +111,9 @@ def test_cpp_tracker(tmp_path):
     subprocess.run(["c++", "-std=c++17", "-Wall", f"-I{core}", f"-I{core / 'vb/third_party'}",
                     root / "tools/tracker_fixture_test.cpp", core / "person_tracker.cpp",
                     "-o", program], check=True)
-    fixtures = [FIXTURE, GAPS, *(root / "contracts/fixtures/vb/analyzers").glob("line_cross_*.json"),
+    line_cross = sorted((root / "contracts/fixtures/vb/analyzers").glob("line_cross_*.json"))
+    assert {path.name for path in line_cross} == LINE_CROSS
+    fixtures = [FIXTURE, GAPS, *line_cross,
                 *FIXTURE.parent.glob("line_confirm_*.json")]
     result = subprocess.run([program, *fixtures], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout

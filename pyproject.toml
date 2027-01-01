@@ -2,12 +2,12 @@
 name = "retail-vision"
 version = "0.2.1"
 requires-python = ">=3.10"
-# vision_base is owned by the vision-base distribution (core-py/pyproject.toml);
-# this wheel ships retail_core only. pip resolves vision-base from its release
-# tag (it is not on PyPI); uv uses the [tool.uv.sources] path below instead.
+# vision_base comes from https://github.com/Seeed-Solution/vision-base; this
+# wheel ships retail_core only. pip installs vision-base from its release tag
+# (it is not on PyPI); uv uses the commit of that tag in [tool.uv.sources].
 dependencies = [
     "numpy>=1.24",
-    "vision-base @ git+https://github.com/Seeed-Solution/retail-vision@vision-base-v0.2.0#subdirectory=core-py",
+    "vision-base @ git+https://github.com/Seeed-Solution/vision-base@v0.2.1#subdirectory=core-py",
 ]
 
 [dependency-groups]
@@ -22,7 +22,8 @@ package-dir = { "" = "core-py" }
 packages = ["retail_core"]
 
 [tool.uv.sources]
-vision-base = { path = "core-py", editable = true }
+# v0.2.1
+vision-base = { git = "https://github.com/Seeed-Solution/vision-base", rev = "856f12c51eef1337e23a2f375f95ce9f3394180c", subdirectory = "core-py" }
 
 [tool.pytest.ini_options]
 testpaths = ["core-py", "tests"]

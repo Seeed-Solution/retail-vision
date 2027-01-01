@@ -26,6 +26,7 @@ FIXTURE = (
     pathlib.Path(__file__).resolve().parents[3]
     / "contracts" / "fixtures" / "vb" / "letterbox_cases.json"
 )
+assert FIXTURE.is_file(), f"missing shared fixture {FIXTURE}"
 CASES = json.loads(FIXTURE.read_text())["cases"]
 
 
