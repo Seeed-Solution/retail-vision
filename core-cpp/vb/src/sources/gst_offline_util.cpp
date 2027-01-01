@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
+#include "sources/gst_parser_util.h"
 #include "sources/gst_source.h"
 namespace vb {
 namespace {
@@ -179,6 +180,7 @@ void gst_offline_pad_added_hw_parse(GstElement*, GstPad* pad, gpointer ud) {
     if (claimed) {
         std::string lerr; bool ok = false;
         GstElement* parser = gst_element_factory_make(pname, nullptr);
+        if (parser) resend_parameter_sets_with_idr(parser);
         if (!parser) lerr = std::string("GStreamer element unavailable: ") + pname;
         else if (!gst_bin_add(GST_BIN(pipe), parser)) { gst_object_unref(parser); lerr = std::string("failed to add ") + pname; }
         else if (!gst_element_link(parser, target)) { gst_bin_remove(GST_BIN(pipe), parser); lerr = std::string("failed to link ") + pname + " to decoder"; }

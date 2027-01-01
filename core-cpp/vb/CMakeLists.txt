@@ -344,6 +344,16 @@ if(VB_TESTS)
         target_link_libraries(test_gst_demux_bridge PRIVATE vb_core PkgConfig::GST)
         add_test(NAME gst_demux_bridge COMMAND test_gst_demux_bridge)
 
+        # Compiles the real Jetson and Rockchip sources against stand-in decoder
+        # elements, so their pipelines are covered without the hardware.
+        pkg_check_modules(GST_ALLOC_TEST REQUIRED IMPORTED_TARGET gstreamer-allocators-1.0)
+        add_executable(test_gst_parser_config tests/test_gst_parser_config.cpp
+            backends/trt/trt_source.cpp backends/rknn/mpp_source.cpp)
+        target_include_directories(test_gst_parser_config PRIVATE backends/trt backends/rknn)
+        target_link_libraries(test_gst_parser_config PRIVATE
+            vb_core PkgConfig::GST PkgConfig::GST_ALLOC_TEST)
+        add_test(NAME gst_parser_config COMMAND test_gst_parser_config)
+
         add_executable(test_file_source tests/test_file_source.cpp)
         target_link_libraries(test_file_source PRIVATE vb_core PkgConfig::GST)
         add_test(NAME file_source COMMAND test_file_source)

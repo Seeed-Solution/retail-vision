@@ -19,6 +19,7 @@
 #include "sources/demux_bridge_gst.h"
 #include "sources/file_url.h"
 #include "sources/gst_offline_util.h"
+#include "sources/gst_parser_util.h"
 #include "sources/gst_source.h"
 #include "vb/json.h"
 
@@ -304,6 +305,7 @@ private:
         }
         g_object_set(a, "location", spec_.url.c_str(), "protocols", protocols,
                      "latency", 100, "drop-on-latency", TRUE, nullptr);
+        resend_parameter_sets_with_idr(p);
         GstCaps* caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGRx", nullptr);
         g_object_set(f, "caps", caps, nullptr);
         gst_caps_unref(caps);

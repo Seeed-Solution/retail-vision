@@ -88,7 +88,7 @@ class GStreamerMPPNative(_GstBase):
                 return
             try:
                 depay = self._make(f"rtp{codec}depay", "depay")
-                parser = self._make(f"{codec}parse", "parser")
+                parser = self._make_hw_parser(codec)
             except RuntimeError as exc:
                 self.unsupported = str(exc)
                 return

@@ -50,8 +50,15 @@
     `file://` and raw pipelines over MQTT `cmd/control`) and `Shard._send_add`
     strict boolean `caps.file_source` gate for local `file:` URLs.
 
+- **H.264/H.265 streams whose parameter sets exist only in the SDP**: the
+  Jetson and Rockchip pipelines (RTSP, `file://` and offline) now set
+  `config-interval=-1` on `h264parse`/`h265parse`, so SPS/PPS(/VPS) precede
+  every IDR. Joining such a stream mid-GOP left `nvv4l2decoder` without output.
+
 ### retail_core 0.2.1
 
+- The MPP sources (`video_mpp.py`, `native.py`) repeat the parameter sets before
+  every IDR in the same way.
 - **`retail_core.native.NativeVideoSource`**: newest frame at the original
   resolution (BGR), decoded by Rockchip MPP or OpenCV/FFmpeg. A lost stream is
   reopened with the same decoder; only a decoder that does not work triggers the

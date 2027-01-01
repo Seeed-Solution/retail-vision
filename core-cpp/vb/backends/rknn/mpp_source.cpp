@@ -23,6 +23,7 @@
 #include "sources/demux_bridge_gst.h"
 #include "sources/file_url.h"
 #include "sources/gst_offline_util.h"
+#include "sources/gst_parser_util.h"
 #include "vb/json.h"
 
 namespace vb {
@@ -405,6 +406,7 @@ private:
         g_object_set(els[0], "location", spec_.url.c_str(), "latency", 100,
                      "drop-on-latency", TRUE, "protocols",
                      tcp ? kRtspLowerTransTcp : kRtspLowerTransUdp, nullptr);
+        resend_parameter_sets_with_idr(els[2]);
         if (!configure_mpp_tail(els[3], els[4], els[5], /*file_mode=*/false, err)) {
             for (GstElement* e : els) gst_object_unref(e);
             return nullptr;
