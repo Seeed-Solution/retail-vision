@@ -139,6 +139,16 @@ class _GstBase:
             raise RuntimeError(f"missing GStreamer element: {factory}")
         return element
 
+    def _make_hw_parser(self, codec):
+        """Parser that repeats SPS/PPS(/VPS) before every IDR.
+
+        By default, sets carried only in the SDP are emitted once, so a hardware
+        decoder that joins mid-GOP gets the next IDR without them.
+        """
+        parser = self._make(f"{codec}parse", "parser")
+        parser.set_property("config-interval", -1)
+        return parser
+
     def _configure_source(self, source, GstRtsp):
         source.set_property("location", self.url)
         source.set_property("latency", self.latency_ms)

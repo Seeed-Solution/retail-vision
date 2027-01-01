@@ -18,6 +18,7 @@
 #include <string>
 
 #include "sources/demux_bridge_core.h"
+#include "sources/gst_parser_util.h"
 #include "vb/backend.h"
 
 namespace vb {
@@ -136,6 +137,7 @@ inline void on_gst_demux_pad_added(GstElement* /*demux*/, GstPad* pad, gpointer 
     GstElement* parser = gst_element_factory_make(parser_factory, nullptr);
     if (parser) {
         gst_object_ref_sink(parser);
+        resend_parameter_sets_with_idr(parser);
         if (cl->on_parser_created) cl->on_parser_created(parser);
     }
     GstPad* parser_sink = nullptr;

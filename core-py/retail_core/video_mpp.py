@@ -22,7 +22,7 @@ class GStreamerMPP(_GstBase):
         pipeline = Gst.Pipeline.new("retail-rtsp-mpp")
         source = self._make("rtspsrc", "source")
         depay = self._make(f"rtp{self.codec}depay", "depay")
-        parser = self._make(f"{self.codec}parse", "parser")
+        parser = self._make_hw_parser(self.codec)
         decoder = self._make("mppvideodec", "decoder")
         capsfilter = self._make("capsfilter", "rgb-caps")
         sink = self._make("appsink", "sink")
