@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
-# Thin retail heatmap app image on vb-base-rk (no vendor libs or OpenCV; pin BASE by digest).
-ARG BASE=vb-base-rk:rel
+# Thin retail heatmap app image on vb-base-rk (no vendor libs or OpenCV). BASE has no default: pass repo@digest.
+ARG BASE
 FROM ${BASE}
 
-ARG BASE_REPO=Seeed-Solution/retail-vision
+ARG BASE_REPO=Seeed-Solution/vision-base
 ARG BUILD_RECORD=
 ARG BASE_COMMIT=
 ARG BASE_IMAGE_DIGEST=

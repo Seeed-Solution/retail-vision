@@ -488,7 +488,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=1.24" },
-    { name = "vision-base", editable = "core-py" },
+    { name = "vision-base", git = "https://github.com/Seeed-Solution/vision-base?subdirectory=core-py&rev=856f12c51eef1337e23a2f375f95ce9f3394180c" },
 ]
 
 [package.metadata.requires-dev]
@@ -817,4 +817,5 @@ wheels = [
 
 [[package]]
 name = "vision-base"
-source = { editable = "core-py" }
+version = "0.2.1"
+source = { git = "https://github.com/Seeed-Solution/vision-base?subdirectory=core-py&rev=856f12c51eef1337e23a2f375f95ce9f3394180c#856f12c51eef1337e23a2f375f95ce9f3394180c" }
