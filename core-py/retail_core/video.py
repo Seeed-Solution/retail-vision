@@ -273,6 +273,14 @@ class GStreamerSoftware(_GstBase):
         return frame
 
 
+# Limits for network streams read through OpenCV/FFmpeg. Slow cameras need several
+# seconds to answer, and after a short pause the running connection recovers faster
+# than a new one, which has to wait for a keyframe again.
+STREAM_OPEN_TIMEOUT_MS = 15000
+STREAM_READ_TIMEOUT_MS = 10000
+STALE_AFTER_MS = 5000
+
+
 class OpenCVFFmpeg:
     """cv2.VideoCapture source for images without GStreamer in OpenCV.
 
@@ -293,13 +301,13 @@ class OpenCVFFmpeg:
     exception, so a network blip cannot turn into a container restart loop.
 
     The thread is also the only one that releases the capture. A read on a
-    silent network stream blocks for up to `stream_timeout_ms`; releasing from
+    silent network stream blocks for up to `stream_read_timeout_ms`; releasing from
     `close()` meanwhile frees memory FFmpeg is still using and crashes the
     process. `close()` therefore only asks the thread to end.
 
     After a long block FFmpeg first hands out the packets it had buffered, which
-    look like live video but are as old as the block. Such a capture is
-    reopened instead.
+    look like live video but are as old as the block. After more than
+    `stale_after_ms` without data the capture is reopened instead.
     """
 
     backend_name = "cv2_ffmpeg"
@@ -308,7 +316,9 @@ class OpenCVFFmpeg:
 
     def __init__(self, url, size=640, transport="tcp", read_timeout_ms=5000,
                  reopen_delay_ms=1000, read_failure_limit=10, native=False,
-                 loop_file=False, stream_timeout_ms=5000, stale_after_ms=2000, **_):
+                 loop_file=False, stream_open_timeout_ms=STREAM_OPEN_TIMEOUT_MS,
+                 stream_read_timeout_ms=STREAM_READ_TIMEOUT_MS,
+                 stale_after_ms=STALE_AFTER_MS, **_):
         self.url = url
         self.size = int(size)
         self.native = bool(native)  # original-resolution BGR, no letterbox
@@ -319,7 +329,8 @@ class OpenCVFFmpeg:
         self.reopen_delay = max(0.05, int(reopen_delay_ms) / 1000.0)
         self.read_failure_limit = max(1, int(read_failure_limit))
         self.live = "://" in self.url and not self.url.startswith("file://")
-        self.stream_timeout_ms = int(stream_timeout_ms)
+        self.stream_open_timeout_ms = int(stream_open_timeout_ms)
+        self.stream_read_timeout_ms = int(stream_read_timeout_ms)
         self.stale_after = int(stale_after_ms) / 1000.0
         self._cv2 = None
         self._thread = None
@@ -356,8 +367,8 @@ class OpenCVFFmpeg:
     # -- background reader ------------------------------------------------
     def _open(self):
         cv2 = self._cv2
-        timeouts = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.stream_timeout_ms,
-                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.stream_timeout_ms] if self.live else []
+        timeouts = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.stream_open_timeout_ms,
+                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.stream_read_timeout_ms] if self.live else []
         cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG, timeouts)
         if not cap.isOpened():
             cap.release()

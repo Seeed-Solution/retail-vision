@@ -13,9 +13,11 @@ in that repository.
 - `cv2_ffmpeg` source: closing it while the camera was silent crashed the process
   about 30 s later. The reader thread now owns its capture and is the only one to
   release it, and a restarted source never shares a capture with the old thread.
-- A silent network stream is given up after 5 s (was 30 s, OpenCV's default) and
-  reopened. Frames that FFmpeg had buffered before the silence are no longer
-  returned as current video. `stream_timeout_ms` and `stale_after_ms` change this.
+- A network stream that was silent for more than 5 s is reopened, and frames that
+  FFmpeg had buffered before the silence are no longer returned as current video.
+  Opening a stream times out after 15 s and a read after 10 s (both were 30 s,
+  OpenCV's default). `stream_open_timeout_ms`, `stream_read_timeout_ms` and
+  `stale_after_ms` change this, also on `NativeVideoSource`.
 
 ### Repository
 

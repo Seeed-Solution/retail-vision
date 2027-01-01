@@ -99,7 +99,8 @@ core-py/retail_core/tests/test_video_close.py::test_close_during_a_blocked_read_
 core-py/retail_core/tests/test_video_close.py::test_restart_does_not_revive_the_blocked_reader
 core-py/retail_core/tests/test_video_close.py::test_frames_buffered_before_a_long_silence_are_dropped
 core-py/retail_core/tests/test_video_close.py::test_waiting_for_the_first_keyframe_is_not_a_silence
-core-py/retail_core/tests/test_video_close.py::test_network_streams_get_short_timeouts_and_files_none
+core-py/retail_core/tests/test_video_close.py::test_network_streams_get_timeouts_and_files_none
+core-py/retail_core/tests/test_video_close.py::test_native_source_passes_the_stream_limits_on
 core-py/retail_core/tests/test_video_close.py::test_real_decoder_survives_close_on_a_silent_stream
 core-py/retail_core/tests/test_video_reconnect.py::test_outage_reopens_the_same_decoder
 core-py/retail_core/tests/test_video_reconnect.py::test_outage_without_a_fallback_does_not_raise[True]

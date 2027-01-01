@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
+from retail_core.native import NativeVideoSource  # noqa: E402
 from retail_core.video import OpenCVFFmpeg  # noqa: E402
 
 FRAME = np.zeros((4, 4, 3), np.uint8)
@@ -124,20 +125,31 @@ def test_waiting_for_the_first_keyframe_is_not_a_silence(capture):
     video.close()
 
 
-def test_network_streams_get_short_timeouts_and_files_none(capture):
+def test_network_streams_get_timeouts_and_files_none(capture):
     capture()
-    for url, expected in (("rtsp://cam/1", [53, 5000, 54, 5000]), ("/clip.mp4", []), ("file:///clip.mp4", [])):
+    for url, expected in (("rtsp://cam/1", [53, 15000, 54, 10000]), ("/clip.mp4", []), ("file:///clip.mp4", [])):
         video = OpenCVFFmpeg(url, native=True)
         video.read()
         video.close()
         assert Capture.made[-1].params == expected
 
 
+def test_native_source_passes_the_stream_limits_on(capture):
+    capture()
+    custom = {"stream_open_timeout_ms": 7000, "stream_read_timeout_ms": 6000, "stale_after_ms": 3000}
+    for limits, params, stale_after in (({}, [53, 15000, 54, 10000], 5.0), (custom, [53, 7000, 54, 6000], 3.0)):
+        video = NativeVideoSource("rtsp://cam/1", decoder="cv2_ffmpeg", **limits)
+        assert video.read() is not None
+        video.close()
+        assert Capture.made[-1].params == params
+        assert video.active.stale_after == stale_after
+
+
 REAL = """
 import sys, time
 from retail_core.video import OpenCVFFmpeg
 OpenCVFFmpeg.close_wait_s = 0.1
-video = OpenCVFFmpeg(sys.argv[1], native=True, stream_timeout_ms=1500)
+video = OpenCVFFmpeg(sys.argv[1], native=True, stream_read_timeout_ms=1500)
 assert video.read() is not None
 time.sleep(0.7)
 reader = video._thread

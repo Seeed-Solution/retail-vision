@@ -16,7 +16,8 @@ import time
 
 import numpy as np
 
-from .video import OpenCVFFmpeg, _GstBase, scrub
+from .video import (STALE_AFTER_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_READ_TIMEOUT_MS,
+                    OpenCVFFmpeg, _GstBase, scrub)
 
 MPP_DEVICE = "/dev/mpp_service"
 DECODERS = ("auto", "gstreamer_mpp", "cv2_ffmpeg")
@@ -139,10 +140,16 @@ class NativeVideoSource:
     lost stream is reopened with the same decoder, waiting 1 s and doubling to
     15 s. Hardware decode is given up, until the process restarts, only when it
     cannot start or when data reached it twice without a frame coming out.
+
+    `stream_open_timeout_ms`, `stream_read_timeout_ms` and `stale_after_ms` apply
+    to software decoding of network streams, see `OpenCVFFmpeg`.
     """
 
     def __init__(self, url, decoder="auto", transport="tcp", loop_file=False,
-                 read_timeout_ms=1000, stall_ms=5000, reconnect_max_ms=15000):
+                 read_timeout_ms=1000, stall_ms=5000, reconnect_max_ms=15000,
+                 stream_open_timeout_ms=STREAM_OPEN_TIMEOUT_MS,
+                 stream_read_timeout_ms=STREAM_READ_TIMEOUT_MS,
+                 stale_after_ms=STALE_AFTER_MS):
         if decoder not in DECODERS:
             raise ValueError(f"unsupported decoder: {decoder} (expected one of {DECODERS})")
         self.url = str(url)
@@ -159,7 +166,10 @@ class NativeVideoSource:
         self._progress = time.monotonic()
         self._software = OpenCVFFmpeg(self.url, transport=transport, native=True,
                                       loop_file=loop_file, read_failure_limit=1,
-                                      read_timeout_ms=read_timeout_ms)
+                                      read_timeout_ms=read_timeout_ms,
+                                      stream_open_timeout_ms=stream_open_timeout_ms,
+                                      stream_read_timeout_ms=stream_read_timeout_ms,
+                                      stale_after_ms=stale_after_ms)
         self._hardware = None
         if decoder != "cv2_ffmpeg":
             if not self.url.startswith(("rtsp://", "rtsps://")):
