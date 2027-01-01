@@ -8,6 +8,15 @@ in that repository.
 
 ## Unreleased
 
+### retail_core
+
+- `cv2_ffmpeg` source: closing it while the camera was silent crashed the process
+  about 30 s later. The reader thread now owns its capture and is the only one to
+  release it, and a restarted source never shares a capture with the old thread.
+- A silent network stream is given up after 5 s (was 30 s, OpenCV's default) and
+  reopened. Frames that FFmpeg had buffered before the silence are no longer
+  returned as current video. `stream_timeout_ms` and `stale_after_ms` change this.
+
 ### Repository
 
 - CI no longer builds and tests the copy of the vision base in this repository;
