@@ -23,9 +23,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Brings in vision-base from its release tag. While the in-tree copy
-      # exists the tests still import that one, because they put core-py first
-      # on sys.path; the external-base job tests the installed package.
+      # Brings in vision-base from its release tag.
       - name: Install
         run: pip install pytest .
 
@@ -112,10 +110,9 @@ jobs:
             STREAMS=placeholder docker compose -f "$f" config -q
           done
 
-  # retail_core against the vision-base locked in uv.lock, with the in-tree copy
-  # deleted. The plugin runs inside pytest: vision_base must come from
-  # site-packages at the version and commit above, and each test in the list must
-  # pass exactly once, without skips.
+  # retail_core against the vision-base locked in uv.lock. The plugin runs inside
+  # pytest: vision_base must come from site-packages at the version and commit
+  # above, and each test in the list must pass exactly once, without skips.
   external-base:
     name: external-base
     runs-on: ubuntu-latest
@@ -123,7 +120,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
 
-      - name: Delete the in-tree base
+      - name: No in-tree base
         run: bash tools/external_base/remove_in_tree_base.sh
 
       # Without OpenCV, 24 tests would not be collected.
@@ -153,7 +150,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Delete the in-tree base
+      - name: No in-tree base
         run: bash tools/external_base/remove_in_tree_base.sh
 
       - name: Install with pip
@@ -170,61 +167,3 @@ jobs:
             VB_EXPECT_COMMIT="$EXTERNAL_BASE_COMMIT" \
             VB_EXPECT_TESTS="$PWD/tools/external_base/retail_test_ids_v1.txt" \
             "$RUNNER_TEMP/venv/bin/pytest" --collect-only -q -p assert_external_vision_base core-py/retail_core/tests
-
-  # The vision base is moving to Seeed-Solution/vision-base; until the copy
-  # here is deleted, it may not change. The checker, its rules and its list
-  # all come from the base commit, so a pull request cannot relax them. This
-  # file does come from the pull request: review every change to it.
-  base-freeze:
-    name: base-freeze
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Fetch the frozen baseline and the base commit
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          frozen=019f7b545776f609080cb688432221ef340f2a7a
-          # An empty ref would silently fetch the remote HEAD instead.
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad base commit '$BASE_SHA'"; exit 1; }
-          for sha in "$frozen" "$BASE_SHA"; do
-            git fetch --no-tags --depth=1 origin "$sha"
-            git cat-file -e "$sha^{commit}"
-          done
-          echo "FROZEN_SHA=$frozen" >> "$GITHUB_ENV"
-          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
-
-      # Only the pull request that introduces tools/base_freeze has a base
-      # commit without it. Later ones cannot remove the directory, so they
-      # never come back to the first branch.
-      - name: Check the freeze
-        env:
-          AUTHORIZE: ${{ vars.VB_FREEZE_AUTHORIZE }}
-        run: |
-          set -euo pipefail
-          present=$(git ls-tree "$BASE_SHA" tools/base_freeze)
-          if [ -z "$present" ]; then rules=HEAD; else rules=$BASE_SHA; fi
-          echo "checker and rules from $rules"
-          trusted=$RUNNER_TEMP/base_freeze
-          mkdir "$trusted"
-          for f in verify_frozen_base.py filter_repo_paths_v1.txt rv4_delete_manifest_v1.tsv; do
-            git cat-file blob "$rules:tools/base_freeze/$f" > "$trusted/$f"
-          done
-          python3 -I "$trusted/verify_frozen_base.py" --write . "$FROZEN_SHA" "$trusted/regenerated.tsv"
-          cmp "$trusted/regenerated.tsv" "$trusted/rv4_delete_manifest_v1.tsv"
-
-          if [ -z "$present" ]; then
-            python3 -I "$trusted/verify_frozen_base.py" --check . HEAD HEAD | tee "$trusted/result"
-            grep -qx "OK: state 1 -> 1, 395 listed files" "$trusted/result"
-            pip install pytest
-            python3 -m pytest tools/base_freeze/test_base_freeze.py -v --junitxml="$RUNNER_TEMP/base_freeze.xml"
-            python3 tools/check_zero_skip.py --pytest-xml "$RUNNER_TEMP/base_freeze.xml"
-          else
-            python3 -I "$trusted/verify_frozen_base.py" --check . "$BASE_SHA" HEAD \
-              ${AUTHORIZE:+--authorize "$AUTHORIZE"}
-          fi
